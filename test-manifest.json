@@ -75,6 +75,13 @@
   "validation": {
     "structured_result_file": "result.json",
     "require_frame_bmp": true,
+    "expected_checks": {
+      "ray_errors": 0,
+      "reflection_errors": 0,
+      "dynamic_errors": 0,
+      "pattern_errors": 0,
+      "descriptor_errors": 0
+    },
     "required_hook_patterns": [
       "CPU_ISA callback=1",
       "XBOX_VOXEL_DEMO_HOOK_OK",
