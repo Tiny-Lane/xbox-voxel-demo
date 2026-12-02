@@ -6,7 +6,7 @@ An independent, deterministic voxel graphics and Xbox Scarlett compatibility tes
 
 - Visual Studio (v145), Windows SDK 10.0.28000.0, GDKX 261000 installed locally.
 - PowerShell 7, Python 3.
-- A built BoxPCXS checkout ([Tiny-Lane/boxpcxs](https://github.com/Tiny-Lane/boxpcxs)) and a compatible PCSH shader transcoder. Defaults expect sibling `boxpcxs` and `vicebox` checkouts; override `-RuntimeBin`, `-Transcoder`, or `build.ps1 -BoxPcXsRoot` as needed.
+- A built BoxPCXS checkout ([Tiny-Lane/boxpcxs](https://github.com/Tiny-Lane/boxpcxs)), the standalone test runner ([Tiny-Lane/boxpcxs-test](https://github.com/Tiny-Lane/boxpcxs-test)), and a compatible PCSH shader transcoder. Defaults expect sibling `boxpcxs`, `boxpcxs-test`, and `vicebox` checkouts; override `-RuntimeBin`, `-Transcoder`, `-TestFrameworkRoot`, or `build.ps1 -BoxPcXsRoot` as needed.
 - SDK and third-party runtime binaries are **not** distributed by this repository.
 
 ## Run
@@ -14,16 +14,20 @@ An independent, deterministic voxel graphics and Xbox Scarlett compatibility tes
 ```powershell
 pwsh -NoProfile -File benchmark.ps1 -Build -Translate -Mode standard
 pwsh -NoProfile -File benchmark.ps1 -Mode uma-buffer
+pwsh -NoProfile -File benchmark.ps1 -Mode uma-tex-linear
+pwsh -NoProfile -File benchmark.ps1 -Mode uma-tex-tiled -Present
 pwsh -NoProfile -File benchmark.ps1 -Mode uma-linear
 pwsh -NoProfile -File benchmark.ps1 -Mode uma-tiled
 ```
 
-The default mode is `uma-tiled`, a correctness regression case. Older runtime builds failed UMA texture and dynamic buffer checks; the 2026-12-02 12:24 build after BoxPCXS `d6f5b37` passed both, including long workloads. Use `standard` as the baseline; see RESULTS.md for the tested DLL hash. Each invocation creates an isolated results directory and PSO cache. Xbox mode runs through BoxPCXS on Windows, not on physical console hardware.
+`benchmark.ps1` is a thin compatibility wrapper around `../boxpcxs-test/run.ps1` using [`test-manifest.json`](test-manifest.json). The default mode is `uma-tiled`, a full UMA correctness regression case. Use `standard` as the baseline; pass `-Present` to exercise foreground `PresentX` presentation (with a UMA color RT when `uma-tex-*` or `uma-linear`/`uma-tiled` is selected). Each invocation creates an isolated results directory and PSO cache. Xbox mode runs through BoxPCXS on Windows, not on physical console hardware.
 
 | Mode | Block geometry | Compute-written mip texture |
 |---|---|---|
 | standard | Standard upload buffer | Standard committed texture |
 | uma-buffer | XMem allocation + CreatePlacedResourceX | Standard committed texture |
+| uma-tex-linear | Standard upload buffer | XG-sized UMA texture, Scarlett LINEAR layout |
+| uma-tex-tiled | Standard upload buffer | XG-sized UMA texture, Scarlett 64KB_S layout |
 | uma-linear | XMem allocation + CreatePlacedResourceX | XG-sized UMA texture, Scarlett LINEAR layout |
 | uma-tiled | XMem allocation + CreatePlacedResourceX | XG-sized UMA texture, Scarlett 64KB_S layout |
 
@@ -43,12 +47,13 @@ pwsh -File benchmark.ps1 -Mode standard -NoReflection
 
 ## Hook integration and playtest recording
 
-All game, hook and recording code is in this repository: `main.cpp` / `scene.hlsl`, `hook_client.h` / `title_hooks.cpp` / `Hooks.vcxproj`, `benchmark.ps1` and `runner/`. No separate vicebox launcher is required. The PCSH transcoder and runtime remain externally supplied dependencies.
+All title and diagnostic hook code lives in this repository (`main.cpp`, `workload.h`, `scene.hlsl`, `bvh.h`, `materials.h`, `memory_probe.h`, `hook_client.h`, `title_hooks.cpp`, `Hooks.vcxproj`, `test-manifest.json`, and the `benchmark.ps1` wrapper). Process monitoring, telemetry collection, BMP diffing, structured validation, baseline comparison, and Markdown/JSON reporting are provided by the standalone [`boxpcxs-test`](https://github.com/Tiny-Lane/boxpcxs-test) framework.
 
 ```powershell
 pwsh -File benchmark.ps1 -Mode standard -Frames 2200 -Dispatches 32 -CaptureEvery 550 -ConsoleProfile XSS
 pwsh -File benchmark.ps1 -Mode standard -DisplayProbe
 pwsh -File benchmark.ps1 -Mode uma-buffer -StreamingHook
+pwsh -File benchmark.ps1 -Profile Performance -Mode uma-tex-tiled -Present -Frames 600 -Dispatches 4
 ```
 
 Use `-ConsoleProfile XSS|XSX|Auto`, `-Trace`, `-DebugLayer`, `-SampleMs 250`, `-TimeoutSeconds 90`, and `-NoMemoryAudit` as needed. Upscaling remains Off to keep image comparisons controlled. `-CaptureEvery` saves matching intermediate GPU frames; screenshot frames are excluded from timing statistics. Real child title PID is emitted by the game and sampled, not the launcher PID. Periodic telemetry snapshots retain the complete source text; the report checks PID consistency. Missing records are not assumed to be zero.
@@ -59,7 +64,7 @@ Each results directory also contains:
 - Timestamped runtime telemetry timeline including FFX and diagnostic text files when produced; raw snapshots and parsed counters.
 - Hook lifecycle events (QPC timestamps), XMem page audit and DirectStorage request CSV from the actual runtime rings at orderly title shutdown. Hard crashes may prevent the final dump.
 - Per-frame CSV, intermediate and final BMPs, matching checkpoint/final image comparisons, PSO prewarm outputs and binary hashes.
-- `report.json` and `report.md`, generated even for an ordinary nonzero guest exit. Run `python runner/report.py <result-dir>` to regenerate offline.
+- Structured `result.json` (schema v1), `validation.json`, `report.json`, and `report.md`, generated even for an ordinary nonzero guest exit. Run `python ../boxpcxs-test/reports/report.py <result-dir>` to regenerate offline.
 
 ## Regression probes
 
@@ -70,10 +75,10 @@ pwsh -NoProfile -File benchmark.ps1 -Mode standard -ApiProbe committed-rt
 pwsh -NoProfile -File benchmark.ps1 -Mode uma-tiled -UmaInitialCommon
 ```
 
-The first three probes deliberately remove a documented workaround. A nonzero result is expected on affected compatibility builds. The last probe creates the UMA texture in COMMON and explicitly transitions mip 1 to UAV before the first dispatch.
+The first three probes deliberately remove earlier workarounds to exercise raw GDKX default device parameters (`DEMO-DEVICE-01`), zero-flag `CreateCommandList` (`DEMO-LIST-01`), and committed RTV/DSV clear-restore (`DEMO-CLEAR-01`). All three probes pass on BoxPCXS builds at or after `1457ecb`. The last probe creates the UMA texture in COMMON and explicitly transitions mip 1 to UAV before the first dispatch.
 
 Outputs: `results/<timestamp>/` holds scenario, binary hashes, stdout/stderr, hook marker, BMPs, image comparison, PSO library and replay/prewarm results. Failures preserve available artifacts. The benchmark returns nonzero on compute data failures, host failures, prewarm failures or missing image artifacts. Pixel differences are reported, not silently treated as exact correctness. See [RESULTS.md](RESULTS.md).
 
 ## Scope
 
-This is an offscreen, fence-synchronized test title, not a complete interactive game or Xbox deployment package. It does not yet implement full FFX/FSR, online Xbox Live, save services, input, audio, PresentX, physical page remapping, large descriptor pressure, streaming or ray tracing. The hook covers the public title ABI callbacks but does not implement GTA-specific patches, actual FSR, live resource resizing or full PresentX. No proprietary SDK headers, generated shaders, runtime DLLs, user data, or original game code are tracked.
+This is a deterministic, fence-synchronized test title (offscreen by default, with optional foreground `PresentX` via `-Present`), not a complete interactive game or Xbox deployment package. It does not yet implement full FFX/FSR upscaling dispatch, online Xbox Live, save services, input, audio, physical page remapping, large descriptor pressure, streaming or hardware ray tracing. The hook covers the public title ABI callbacks without title-specific binary patches. No proprietary SDK headers, generated shaders, runtime DLLs, user data, or original game code are tracked.

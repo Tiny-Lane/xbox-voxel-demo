@@ -1,5 +1,5 @@
 // Deterministic procedural block world. Original assets and shaders.
-cbuffer Params : register(b0) { float angle; uint tick; uint objects; uint mode; };
+cbuffer Params : register(b0) { float angle; uint tick; uint objects; uint mode; uint dispatchIndex; };
 Texture2D<uint> pattern : register(t0);
 StructuredBuffer<float4> blocks : register(t1);
 RWTexture2D<uint> outputPattern : register(u0);
@@ -8,7 +8,8 @@ struct Node {float3 lo;uint escape;float3 hi;uint block;};
 StructuredBuffer<Node> nodes : register(t2);
 Texture2D<float4> material : register(t3);
 RWByteAddressBuffer rayCheck : register(u2);
-#define DEMO_RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),RootConstants(num32BitConstants=4,b0),DescriptorTable(SRV(t0,numDescriptors=4)),DescriptorTable(UAV(u0,numDescriptors=3))"
+StructuredBuffer<uint> descriptorTag : register(t4);
+#define DEMO_RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),RootConstants(num32BitConstants=5,b0),DescriptorTable(SRV(t0,numDescriptors=5)),DescriptorTable(UAV(u0,numDescriptors=3))"
 
 // Stackless traversal of actual scene bounds. The escape index skips a subtree.
 // No vendor instruction or hardware DXR is implied by this software path.
@@ -48,6 +49,7 @@ void CS(uint3 p:SV_DispatchThreadID) {
     }
     if (all(p==0)) {
         arguments.Store4(0,uint4(36,objects,0,0));
+        rayCheck.Store(16384+dispatchIndex*4,descriptorTag[0]);
     }
 }
 static const float3 corners[8] = {
@@ -60,7 +62,7 @@ struct VOut { float4 pos:SV_Position; float3 normal:NORMAL; float3 world:TEXCOOR
 [RootSignature(DEMO_RS)]
 VOut VS(uint v:SV_VertexID,uint instance:SV_InstanceID) {
     VOut o;
-    float4 b=blocks[instance];
+    float4 b=blocks[instance+dispatchIndex];
     float3 p=corners[inds[v]]*0.5+b.xyz;
     o.normal=normals[v/6]; o.world=p; o.mat=(uint)b.w;
     float3 eye=float3(24*cos(angle),20,24*sin(angle));

@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "name": "Xbox Voxel Demo",
+  "kind": "active_demo",
+  "executables": {
+    "pc": "build/pc/xbox-voxel-demo.exe",
+    "xbox": "build/xbox/xbox-voxel-demo.exe",
+    "hook_dll": "build/hooks/xbox_voxel_demo_hooks.dll"
+  },
+  "build": {
+    "command": ["pwsh", "-NoProfile", "-File", "build.ps1"],
+    "materials_command": ["python", "materials.py", "build/materials"],
+    "materials_dir": "build/materials"
+  },
+  "shaders": {
+    "pack_dir": "build/pcsh",
+    "pack_name": "voxel.pcshp",
+    "max_wave": 32,
+    "jobs": 3,
+    "inputs": [
+      "build/shaders/xbox/vs.cso",
+      "build/shaders/xbox/ps.cso",
+      "build/shaders/xbox/cs.cso"
+    ],
+    "compute_shader": "build/shaders/xbox/cs.cso"
+  },
+  "runtime": {
+    "required_files": [
+      "boxpcxs-host.exe",
+      "d3d12_xs.dll",
+      "xmem.dll",
+      "xg_xs.dll",
+      "xgameruntime.dll",
+      "XCRDAPI.dll",
+      "amd_fidelityfx_loader_xbox.dll",
+      "amd_fidelityfx_upscaler_xbox.dll",
+      "amd_fidelityfx_dx12.dll"
+    ],
+    "default_runtime_bin": "../boxpcxs/bin",
+    "default_transcoder": "../vicebox/tools/shader_cache_transcoder/target/release/pc_compat_shader_transcoder.exe"
+  },
+  "defaults": {
+    "mode": "uma-tiled",
+    "api_probe": "none",
+    "console_profile": "XSS",
+    "frames": 60,
+    "dispatches": 4,
+    "timeout_seconds": 90,
+    "sample_ms": 250,
+    "out_root": "results",
+    "env": {
+      "PC_COMPAT_XCRDAPI_BCPACK_CACHE": "0",
+      "PC_COMPAT_XCRDAPI_BCPACK_DECODE": "1",
+      "PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK": "0"
+    }
+  },
+  "modes": [
+    "standard",
+    "uma-buffer",
+    "uma-tex-linear",
+    "uma-tex-tiled",
+    "uma-linear",
+    "uma-tiled",
+    "descriptor-churn",
+    "uma-descriptor-churn",
+    "async-compute",
+    "uma-async-compute"
+  ],
+  "api_probes": [
+    "none",
+    "default-device",
+    "standard-list",
+    "committed-rt"
+  ],
+  "validation": {
+    "structured_result_file": "result.json",
+    "require_frame_bmp": true,
+    "required_hook_patterns": [
+      "CPU_ISA callback=1",
+      "XBOX_VOXEL_DEMO_HOOK_OK",
+      "FFX_CONTROL valid=1",
+      "TITLE_END"
+    ],
+    "display_hook_pattern": "DISPLAY_RESERVE .*hr=00000000",
+    "streaming_hook_pattern": "STREAM_PUBLISH"
+  }
+}

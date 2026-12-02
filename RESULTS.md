@@ -98,6 +98,22 @@ BoxPCXS `d6f5b37` 补齐普通 shader-visible heap 镜像及 lazy SRV/UAV 同步
 
 Standard 2200帧/32 dispatch `20261202-122744-345`，全部阶段通过；warm telemetry: 65504 dispatch, compute328.24ms, tblUma24.80ms, tbl.scans67551, bufSrvs135102, refresh calls0。相较 `20261202-120348-014` 的472.13ms/133055，明显改善；两次截图配置略有不同，未做严格重复配对。warm median2.189ms、record avg0.263ms，PC1.231ms/0.052ms。DEMO-PERF-01 剩余成本待分析，不声称完全消除。
 
+## 2026-12-02 独立测试层迁移、三项 API 探针与前台纯 UMA 纹理渲染验收
+
+本仓库已将运行监控、图像比对与报告生成剥离至独立测试层 [Tiny-Lane/boxpcxs-test](https://github.com/Tiny-Lane/boxpcxs-test)，仅保留 `test-manifest.json` 与薄转发包装 `benchmark.ps1`；清理重复的 `compare.py` 与 `runner/`，拆出 `workload.h`，并新增纯 UMA 纹理模式（`uma-tex-linear` / `uma-tex-tiled`）、结构化 `result.json` 输出与前台 `-Present`（`PresentX` + UMA color RT）支持。
+
+在 BoxPCXS 合并 `4ceb4df`（`DEMO-PERF-01` 普通 SRV 负缓存 + XMem 私有 64 KiB WriteWatch）、`292ce6e`（Compute Dispatch UAV 屏障合并）、`bfe553b`（`DEMO-DEVICE-01`）、`11be663`（`DEMO-CLEAR-01`）、`1457ecb`（`DEMO-LIST-01`）以及 Lazy 描述符状态/表扫描 `ListRefreshMemo` 收尾后，最新复测结果如下：
+
+| 场景 | 帧数 / Dispatch | 结果 | 关键指标 |
+|---|---:|---|---|
+| `-Mode standard -ApiProbe default-device` | 60 / 4 | PASS (exit=0) | 默认设备 `HRESULT=0`，冷/热读回零错误 |
+| `-Mode standard -ApiProbe standard-list` | 60 / 4 | PASS (exit=0) | 零 flags CommandList Reset/提交/读回零错误 |
+| `-Mode standard -ApiProbe committed-rt` | 60 / 4 | PASS (exit=0) | Committed RTV/DSV Clear/Draw/Copy/读回零错误 |
+| `-Mode uma-tex-tiled -Present` | 60 / 4 | PASS (exit=0) | `presents=60`，`uma_color_rt=1`，`pattern_bad=0`，`non_sky=147091`，warm median `0.919 ms`，图像哈希 `4b24bb11530c879e` |
+| `-Mode standard` | 60 / 4 | PASS (exit=0) | `pattern_bad=0`，`non_sky=147091`，warm median `0.798 ms`，与 `uma-tex-tiled -Present` 像素哈希完全一致（`4b24bb11530c879e`） |
+| `-Profile Performance -Mode standard` | 2200 / 32 | PASS (exit=0) | `tblUma` 从早期 `472.13 ms` 降至 `7.41 ms`，`tableOpt.memo=67549/67551`，`refresh calls=0` |
+| `-Profile Performance -Mode uma-tiled` | 2200 / 32 | PASS (exit=0) | `tblUma=116.58 ms`，动态 WriteWatch 增量同步 `defSync=2047 (8.02 MB)`，冷/热读回零错误 |
+
 ## 下一阶段测试建议（非已确认缺陷）
 
 保持同源、可切换工作负载：先为现有每帧录制路径增加分段 CPU 时间、首帧懒 PSO 等待与 descriptor 绑定阶段计时；再加入 chunk 多 draw、大型动态描述符池、流式资源、跨队列 compute、subresource/alias、HDR、多 RT、真实图形呈现。每种增量需先确保 Windows 与 guest 的读回及视觉输出一致，再比较开销。现有 4 descriptor / 1 indirect draw 每帧不足以复现原游戏 OOM 或光照异常。

@@ -1,6 +1,6 @@
 // Original cooperative diagnostic plugin. No GTA RVAs or binary patches.
 #include "common/title_hooks_abi.h"
-#include "page_audit_ring.h"
+#include <atomic>
 #include "amd_fidelityfx_xbox/ffx_xbox_control.h"
 #include <array>
 #include <bit>
@@ -42,7 +42,7 @@ void __cdecl InstallCpu(HMODULE title,uint8_t isa,uint8_t mode,int force,int clz
 void __cdecl InstallXMem(HMODULE title,const BoxPcXsXMemHostApiV1* host){
     if(!title||!host||host->structSize<sizeof(*host))return;
     xmemSeen=true;
-    if(host->traceLine)host->traceLine("[XboxVoxelDemo] XMem audit attached");
+    if(host->traceLine)host->traceLine("[XboxVoxelDemo] XMem title hook attached");
     log("XBOX_VOXEL_DEMO_HOOK_OK abi=1 host_size=%u",host->structSize);
 }
 int __cdecl FfxInstall(const BoxPcXsFfxHostApiV1* host){
@@ -91,44 +91,7 @@ HRESULT __cdecl ReserveDisplay(SIZE_T bytes,void** out){
 const BoxPcXsTitleHooksV1 hooks{kBoxPcXsTitleHooksAbiVersion,sizeof(hooks),"XboxVoxelDemo",
     &InstallCpu,&InstallXMem,&ffx,&QueryStreaming,&ReserveDisplay};
 
-template<class Ring> const Ring* ring(const wchar_t* module,const char* symbol,uint32_t magic,uint32_t capacity){
-    HMODULE m=GetModuleHandleW(module);if(!m)return nullptr;
-    const auto* r=reinterpret_cast<const Ring*>(GetProcAddress(m,symbol));
-    if(!r||r->magic!=magic||r->version!=pc_compat::kPageAuditVersion||r->capacity!=capacity)return nullptr;
-    return r;
-}
-FILE* openArtifact(const wchar_t* suffix){
-    wchar_t path[1024]{};DWORD n=GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_HOOK_LOG",path,1024);
-    if(!n||n>=1024||n+wcslen(suffix)>=1024)return nullptr;
-    wcscat_s(path,suffix);FILE* f=nullptr;
-    return _wfopen_s(&f,path,L"wb")==0?f:nullptr;
-}
-void DumpAudits(){
-    // At title shutdown all demo GPU/storage operations have completed.
-    // Capture actual published records only, and report overwritten slots.
-    if(const auto* r=ring<pc_compat::XMemAuditRing>(L"xmem.dll","g_xmemPageAuditRing",pc_compat::kXMemAuditMagic,pc_compat::kXMemAuditCapacity)){
-        uint64_t end=r->writeSeq.load(std::memory_order_acquire),start=end>r->capacity?end-r->capacity:0,valid=0;
-        FILE* f=openArtifact(L".xmem.csv");
-        if(f)std::fputs("seq,op,va,pfn,extra,tid,aux1,aux2\n",f);
-        for(uint64_t i=start;i<end;++i){
-            const auto& e=r->entries[i&(r->capacity-1)];if(e.seq!=i+1)continue;++valid;
-            if(f)std::fprintf(f,"%llu,%u,%llu,%llu,%llu,%u,%u,%u\n",e.seq,e.op,e.va,e.pfn,e.extra,e.tid,e.aux1,e.aux2);
-        }
-        if(f)std::fclose(f);
-        log("XMEM_AUDIT written=%llu captured=%llu overwritten=%llu invalid=%llu",end,valid,start,end-start-valid);
-    }else log("XMEM_AUDIT unavailable=1");
-    if(const auto* r=ring<pc_compat::XcrdapiAuditRing>(L"XCRDAPI.dll","g_xcrdapiAuditRing",pc_compat::kXcrdapiAuditMagic,pc_compat::kXcrdapiAuditCapacity)){
-        uint64_t end=r->writeSeq.load(std::memory_order_acquire),start=end>r->capacity?end-r->capacity:0,valid=0;
-        FILE* f=openArtifact(L".storage.csv");
-        if(f)std::fputs("seq,flags,src_bytes,dst_bytes,hr,tid\n",f);
-        for(uint64_t i=start;i<end;++i){
-            const auto& e=r->entries[i&(r->capacity-1)];if(e.seq!=i+1)continue;++valid;
-            if(f)std::fprintf(f,"%llu,%u,%u,%u,%u,%u\n",e.seq,e.flags,e.srcSize,e.dstSize,e.hr,e.tid);
-        }
-        if(f)std::fclose(f);
-        log("STORAGE_AUDIT written=%llu captured=%llu overwritten=%llu invalid=%llu",end,valid,start,end-start-valid);
-    }else log("STORAGE_AUDIT unavailable=1");
-}
+// Runtime audit collection belongs to the external test framework.
 }
 extern "C" __declspec(dllexport) const BoxPcXsTitleHooksV1* __cdecl BoxPcXsGetTitleHooksV1(uint32_t version){
     return version==kBoxPcXsTitleHooksAbiVersion?&hooks:nullptr;
@@ -154,6 +117,5 @@ extern "C" __declspec(dllexport) int __cdecl DemoHookPublishStreaming(uint64_t a
     log("STREAM_PUBLISH bytes=%llu pages=%zu",bytes,streamTable.size());return 1;
 }
 extern "C" __declspec(dllexport) void __cdecl DemoHookFinish(){
-    DumpAudits();
     log("TITLE_END cpu=%u xmem=%u stream_queries=%u display_calls=%u",cpuSeen?1u:0u,xmemSeen?1u:0u,streamQueries.load(),displayCalls.load());
 }
