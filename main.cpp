@@ -17,10 +17,16 @@
 #include <array>
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 #include "vs.h"
 #include "ps.h"
 #include "cs.h"
+#include "pshdr.h"
+#include "vsresolve.h"
+#include "psresolve.h"
 #include "bvh.h"
 
 template<class T> struct Obj {
@@ -32,6 +38,8 @@ template<class T> struct Obj {
     Obj()=default;
     Obj(const Obj&)=delete;
     Obj& operator=(const Obj&)=delete;
+    Obj(Obj&& other) noexcept:p(other.p){other.p=nullptr;}
+    Obj& operator=(Obj&& other) noexcept{if(this!=&other){if(p)p->Release();p=other.p;other.p=nullptr;}return *this;}
 };
 #undef OUT
 #define OUT(o) __uuidof(*((o).p)), (o).out()
@@ -129,6 +137,7 @@ static double ms(std::chrono::steady_clock::time_point a){return std::chrono::du
 #include "memory_probe.h"
 #include "hook_client.h"
 #include "workload.h"
+#include "stress_passes.h"
 #include "performance_abi.h"
 #ifdef DEMO_XBOX
 // Native SDK entry points; exercises the same DLL and title-hook loading path
@@ -293,8 +302,13 @@ static int run(unsigned frames,unsigned workload) {
     auto materialBytes=loadMaterials();
     if(materialBytes.size()!=32768)throw std::runtime_error("BC1 material size");
     std::printf("BVH nodes=%zu bytes=%zu material_bytes=%zu\n",nodes.size(),nodes.size()*sizeof(BvhNode),materialBytes.size());
-    const UINT tagCount=mode.churn?workload*2:1;
-    const UINT rayBytes=kRayCheckBytes+workload*4;
+    const UINT tagCount=mode.churn?workload*2:workload;
+    const UINT indirectCount=mode.indirectCount(workload);
+    const UINT workerCount=mode.workerCount(workload);
+    const UINT drawChunks=mode.drawChunkCount();
+    const StressReadbackLayout checkLayout(tagCount,indirectCount,workerCount,mode.hdrAlias);
+    const UINT rayBytes=static_cast<UINT>(checkLayout.byteCount);
+    const UINT argsBytes=mode.indirectBatch?indirectCount*32u:256u;
     #ifdef DEMO_XBOX
     XboxMemory umaBlocks,umaPattern,umaColor;
     void* blockCpu=nullptr;
@@ -309,8 +323,9 @@ static int run(unsigned frames,unsigned workload) {
     const bool tiled=false;
     #endif
     Obj<ID3D12Heap> colorHeap,depthHeap;
-    Obj<ID3D12Resource> color,depth,pat,blockBuffer,args,readback,patternReadback;
+    Obj<ID3D12Resource> color,depth,pat,blockBuffer,args,readback,patternReadback,argsReadback;
     Obj<ID3D12Resource> nodeBuffer,rayBuffer,rayReadback,material,materialUpload,tags;
+    Obj<ID3D12Resource> aliasTexture,aliasReadback,hdrColor,auxiliaryColor,hdrReadback,auxiliaryReadback;
     resource(dev.get(),tags,buffer(UINT64(tagCount)*4),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,"descriptor tags");
     void* tagMap=nullptr;check(tags->Map(0,nullptr,&tagMap),"tag map");
     for(UINT i=0;i<tagCount;++i)static_cast<uint32_t*>(tagMap)[i]=tagValue(i);
@@ -356,6 +371,21 @@ static int run(unsigned frames,unsigned workload) {
         attachment(color,colorHeap,texture(W,H,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),D3D12_RESOURCE_STATE_RENDER_TARGET,"color placed");
         attachment(depth,depthHeap,texture(W,H,DXGI_FORMAT_D32_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),D3D12_RESOURCE_STATE_DEPTH_WRITE,"depth placed");
     }
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT aliasFootprints[2]{};
+    UINT aliasRows[2]{};UINT64 aliasRowBytes[2]{};UINT64 aliasReadbackBytes=0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT hdrSampleFootprint{};
+    if(mode.hdrAlias){
+        resource(dev.get(),aliasTexture,texture(kAliasMip0Width,kAliasMip0Width,DXGI_FORMAT_R32_TYPELESS,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,2),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,"typed alias texture");
+        resource(dev.get(),hdrColor,texture(W,H,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET,"HDR color target");
+        resource(dev.get(),auxiliaryColor,texture(W,H,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET,"HDR auxiliary target");
+        const auto aliasDesc=aliasTexture->GetDesc();
+        dev->GetCopyableFootprints(&aliasDesc,0,2,0,aliasFootprints,aliasRows,aliasRowBytes,&aliasReadbackBytes);
+        resource(dev.get(),aliasReadback,buffer(aliasReadbackBytes),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,"alias readback");
+        hdrSampleFootprint.Footprint.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+        hdrSampleFootprint.Footprint.Width=4;hdrSampleFootprint.Footprint.Height=4;hdrSampleFootprint.Footprint.Depth=1;hdrSampleFootprint.Footprint.RowPitch=256;
+        resource(dev.get(),hdrReadback,buffer(1024),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,"HDR sample readback");
+        resource(dev.get(),auxiliaryReadback,buffer(1024),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,"auxiliary sample readback");
+    }
     void* mapped=nullptr;
 #ifdef DEMO_XBOX
     // CPU-visible title memory bound by its GPU VA, like a console UMA allocation.
@@ -391,20 +421,25 @@ static int run(unsigned frames,unsigned workload) {
     check(blockBuffer->Map(0,nullptr,&mapped),"blocks map");std::memcpy(mapped,blocks.data(),blocks.size()*sizeof(Block));blockBuffer->Unmap(0,nullptr);
     std::printf("RESOURCE_MODE uma_buffer=0 uma_texture=0 uma_color_rt=0 tiled=0 present=%u\n",presentMode?1u:0u);
 #endif
-    resource(dev.get(),args,buffer(256,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),D3D12_HEAP_TYPE_DEFAULT,mode.asyncCompute?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_UNORDERED_ACCESS,"indirect args");
+    resource(dev.get(),args,buffer(argsBytes,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),D3D12_HEAP_TYPE_DEFAULT,mode.asyncCompute?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_UNORDERED_ACCESS,"indirect args");
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{},pfp{};UINT64 total=0,ptotal=0;auto cd=color->GetDesc();auto pd=pat->GetDesc();
     dev->GetCopyableFootprints(&cd,0,1,0,&fp,nullptr,nullptr,&total);dev->GetCopyableFootprints(&pd,1,1,0,&pfp,nullptr,nullptr,&ptotal);
     resource(dev.get(),readback,buffer(total),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,"color readback");
     resource(dev.get(),patternReadback,buffer(ptotal),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,"pattern readback");
-    constexpr UINT srvCount=5,uavCount=3,gfxBase=0,uavBase=5,csBase=8,baseSlots=13,chunkDraws=64;
-    const UINT heapSlots=baseSlots+(mode.churn?(workload+chunkDraws)*srvCount:0);
+    if(mode.indirectBatch)resource(dev.get(),argsReadback,buffer(argsBytes),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,"indirect args readback");
+    constexpr UINT srvCount=7,uavCount=7,gfxBase=0,uavBase=7,csBase=14,baseSlots=21;
+    const UINT heapSlots=baseSlots+(mode.churn?(workload+drawChunks)*srvCount:0);
     Obj<ID3D12DescriptorHeap> rtv,dsv,views,staging;
-    D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.NumDescriptors=1;hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;check(dev->CreateDescriptorHeap(&hd,OUT(rtv)),"rtv heap");
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.NumDescriptors=mode.hdrAlias?3:1;hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;check(dev->CreateDescriptorHeap(&hd,OUT(rtv)),"rtv heap");
     hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;check(dev->CreateDescriptorHeap(&hd,OUT(dsv)),"dsv heap");
     hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=heapSlots;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;check(dev->CreateDescriptorHeap(&hd,OUT(views)),"view heap");
     if(mode.churn){hd.NumDescriptors=baseSlots;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_NONE;check(dev->CreateDescriptorHeap(&hd,OUT(staging)),"CPU staging heap");}
     auto rt=rtv->GetCPUDescriptorHandleForHeapStart();auto ds=dsv->GetCPUDescriptorHandleForHeapStart();
+    const UINT rtvInc=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const auto hdrRt=D3D12_CPU_DESCRIPTOR_HANDLE{rt.ptr+rtvInc};
+    const auto auxiliaryRt=D3D12_CPU_DESCRIPTOR_HANDLE{rt.ptr+UINT64(rtvInc)*2};
     dev->CreateRenderTargetView(color.get(),nullptr,rt);dev->CreateDepthStencilView(depth.get(),nullptr,ds);
+    if(mode.hdrAlias){dev->CreateRenderTargetView(hdrColor.get(),nullptr,hdrRt);dev->CreateRenderTargetView(auxiliaryColor.get(),nullptr,auxiliaryRt);}
     UINT inc=dev->GetDescriptorHandleIncrementSize(hd.Type);auto cpu=views->GetCPUDescriptorHandleForHeapStart();auto gpu=views->GetGPUDescriptorHandleForHeapStart();
     auto cpuAt=[&](UINT i){return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr+SIZE_T(i)*inc};};
     auto gpuAt=[&](UINT i){return D3D12_GPU_DESCRIPTOR_HANDLE{gpu.ptr+UINT64(i)*inc};};
@@ -416,15 +451,21 @@ static int run(unsigned frames,unsigned workload) {
     srv={};srv.Format=DXGI_FORMAT_BC1_UNORM;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=1;dev->CreateShaderResourceView(material.get(),&srv,sourceAt(gfxBase+3));
     D3D12_SHADER_RESOURCE_VIEW_DESC tagView{};tagView.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;tagView.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;tagView.Buffer.NumElements=1;tagView.Buffer.StructureByteStride=4;
     dev->CreateShaderResourceView(tags.get(),&tagView,sourceAt(gfxBase+4));
-    // Compute uses the same SRVs except t0, which is simultaneously a UAV.
-    srv.Format=DXGI_FORMAT_R32_UINT;dev->CreateShaderResourceView(nullptr,&srv,sourceAt(csBase));
-    dev->CopyDescriptorsSimple(4,sourceAt(csBase+1),sourceAt(gfxBase+1),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    srv={};srv.Format=DXGI_FORMAT_R32_FLOAT;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=2;dev->CreateShaderResourceView(aliasTexture.get(),&srv,sourceAt(gfxBase+5));
+    srv={};srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=1;dev->CreateShaderResourceView(hdrColor.get(),&srv,sourceAt(gfxBase+6));
+    // Compute keeps t0 null because the same register is an output UAV.
+    srv={};srv.Format=DXGI_FORMAT_R32_UINT;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=1;dev->CreateShaderResourceView(nullptr,&srv,sourceAt(csBase));
+    dev->CopyDescriptorsSimple(srvCount-1,sourceAt(csBase+1),sourceAt(gfxBase+1),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=DXGI_FORMAT_R32_UINT;uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;uav.Texture2D.MipSlice=1;dev->CreateUnorderedAccessView(pat.get(),nullptr,&uav,sourceAt(uavBase));
-    uav={};uav.Format=DXGI_FORMAT_R32_TYPELESS;uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;uav.Buffer.NumElements=64;uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;dev->CreateUnorderedAccessView(args.get(),nullptr,&uav,sourceAt(uavBase+1));
+    uav={};uav.Format=DXGI_FORMAT_R32_TYPELESS;uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;uav.Buffer.NumElements=argsBytes/4;uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;dev->CreateUnorderedAccessView(args.get(),nullptr,&uav,sourceAt(uavBase+1));
     uav.Buffer.NumElements=rayBytes/4;dev->CreateUnorderedAccessView(rayBuffer.get(),nullptr,&uav,sourceAt(uavBase+2));
+    uav={};uav.Format=DXGI_FORMAT_R32_UINT;uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;uav.Texture2D.MipSlice=0;dev->CreateUnorderedAccessView(aliasTexture.get(),nullptr,&uav,sourceAt(uavBase+3));
+    uav.Texture2D.MipSlice=1;dev->CreateUnorderedAccessView(aliasTexture.get(),nullptr,&uav,sourceAt(uavBase+4));
+    uav={};uav.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;dev->CreateUnorderedAccessView(hdrColor.get(),nullptr,&uav,sourceAt(uavBase+5));
+    dev->CreateUnorderedAccessView(auxiliaryColor.get(),nullptr,&uav,sourceAt(uavBase+6));
     if(mode.churn)dev->CopyDescriptorsSimple(baseSlots,cpuAt(0),sourceAt(0),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_DESCRIPTOR_RANGE ranges[2]{};ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=srvCount;ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[1].NumDescriptors=uavCount;
-    D3D12_ROOT_PARAMETER roots[3]{};roots[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;roots[0].Constants.Num32BitValues=5;roots[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_PARAMETER roots[3]{};roots[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;roots[0].Constants.Num32BitValues=6;roots[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
     for(UINT i=0;i<2;++i){roots[i+1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;roots[i+1].DescriptorTable={1,&ranges[i]};roots[i+1].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;}
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs{};rs.Version=D3D_ROOT_SIGNATURE_VERSION_1_0;rs.Desc_1_0={3,roots,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     Obj<ID3DBlob> blob,err;check(D3D12SerializeVersionedRootSignature(&rs,&blob.p,&err.p),"serialize root");Obj<ID3D12RootSignature> root;check(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),OUT(root)),"root");
@@ -435,12 +476,15 @@ static int run(unsigned frames,unsigned workload) {
     auto& blend=gp.BlendState.RenderTarget[0];blend.SrcBlend=D3D12_BLEND_ONE;blend.DestBlend=D3D12_BLEND_ZERO;blend.BlendOp=D3D12_BLEND_OP_ADD;blend.SrcBlendAlpha=D3D12_BLEND_ONE;blend.DestBlendAlpha=D3D12_BLEND_ZERO;blend.BlendOpAlpha=D3D12_BLEND_OP_ADD;blend.LogicOp=D3D12_LOGIC_OP_NOOP;blend.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
     gp.DepthStencilState.DepthEnable=TRUE;gp.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;gp.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_LESS;gp.DepthStencilState.StencilReadMask=gp.DepthStencilState.StencilWriteMask=0xff;gp.DepthStencilState.FrontFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};gp.DepthStencilState.BackFace=gp.DepthStencilState.FrontFace;
     gp.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;gp.NumRenderTargets=1;gp.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;gp.DSVFormat=DXGI_FORMAT_D32_FLOAT;gp.SampleDesc.Count=1;
-    Obj<ID3D12PipelineState> graphics;psoStart=std::chrono::steady_clock::now();
+    Obj<ID3D12PipelineState> graphics,hdrGraphics,resolveGraphics;psoStart=std::chrono::steady_clock::now();
+#ifdef DEMO_XBOX
+    #pragma warning(push)
+    #pragma warning(disable:4324)
+#endif
+    auto createGraphics=[&](D3D12_GRAPHICS_PIPELINE_STATE_DESC desc,Obj<ID3D12PipelineState>& output,const char* label){
 #ifdef DEMO_XBOX
     // Use the official Device2 stream API (rather than the desktop-only
     // CreateGraphicsPipelineState passthrough in the compatibility layer).
-    #pragma warning(push)
-    #pragma warning(disable:4324) // D3D12 stream subobjects require pointer alignment.
     struct Stream {
         alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rtag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;ID3D12RootSignature* root;
         alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE vtag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;D3D12_SHADER_BYTECODE vs;
@@ -454,21 +498,57 @@ static int run(unsigned frames,unsigned workload) {
         alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE dftag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;DXGI_FORMAT dsv;
         alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE sdtag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;DXGI_SAMPLE_DESC sample;
     } stream{};
-    #pragma warning(pop)
-    stream.root=gp.pRootSignature;stream.vs=gp.VS;stream.ps=gp.PS;stream.blend=gp.BlendState;stream.mask=gp.SampleMask;
-    stream.raster=gp.RasterizerState;stream.depth=gp.DepthStencilState;stream.topology=gp.PrimitiveTopologyType;
-    stream.formats.NumRenderTargets=1;stream.formats.RTFormats[0]=gp.RTVFormats[0];stream.dsv=gp.DSVFormat;stream.sample=gp.SampleDesc;
+    stream.root=desc.pRootSignature;stream.vs=desc.VS;stream.ps=desc.PS;stream.blend=desc.BlendState;stream.mask=desc.SampleMask;
+    stream.raster=desc.RasterizerState;stream.depth=desc.DepthStencilState;stream.topology=desc.PrimitiveTopologyType;
+    stream.formats.NumRenderTargets=desc.NumRenderTargets;std::memcpy(stream.formats.RTFormats,desc.RTVFormats,sizeof(desc.RTVFormats));stream.dsv=desc.DSVFormat;stream.sample=desc.SampleDesc;
     D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{sizeof(stream),&stream};
-    check(static_cast<ID3D12Device2*>(dev.get())->CreatePipelineState(&streamDesc,OUT(graphics)),"graphics stream PSO");
+    check(static_cast<ID3D12Device2*>(dev.get())->CreatePipelineState(&streamDesc,OUT(output)),label);
 #else
-    check(dev->CreateGraphicsPipelineState(&gp,OUT(graphics)),"graphics PSO");
+    check(dev->CreateGraphicsPipelineState(&desc,OUT(output)),label);
 #endif
+    };
+#ifdef DEMO_XBOX
+    #pragma warning(pop)
+#endif
+    createGraphics(gp,graphics,"graphics PSO");
+    if(mode.hdrAlias){
+        auto hdrGp=gp;hdrGp.PS={g_pshdr,sizeof(g_pshdr)};hdrGp.NumRenderTargets=2;
+        hdrGp.RTVFormats[0]=DXGI_FORMAT_R16G16B16A16_FLOAT;hdrGp.RTVFormats[1]=DXGI_FORMAT_R16G16B16A16_FLOAT;
+        createGraphics(hdrGp,hdrGraphics,"HDR MRT PSO");
+        auto resolveGp=gp;resolveGp.VS={g_vsresolve,sizeof(g_vsresolve)};resolveGp.PS={g_psresolve,sizeof(g_psresolve)};
+        resolveGp.DepthStencilState.DepthEnable=FALSE;resolveGp.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+        resolveGp.DSVFormat=DXGI_FORMAT_UNKNOWN;resolveGp.NumRenderTargets=1;resolveGp.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        createGraphics(resolveGp,resolveGraphics,"HDR resolve PSO");
+    }
     double graphicsPsoMs=ms(psoStart);
     D3D12_INDIRECT_ARGUMENT_DESC ia{};ia.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;D3D12_COMMAND_SIGNATURE_DESC sig{};sig.ByteStride=16;sig.NumArgumentDescs=1;sig.pArgumentDescs=&ia;
     Obj<ID3D12CommandSignature> signature;check(dev->CreateCommandSignature(&sig,nullptr,OUT(signature)),"indirect signature");
+    Obj<ID3D12CommandSignature> computeSignature;
+    if(mode.indirectBatch){
+        D3D12_INDIRECT_ARGUMENT_DESC computeArgs[2]{};
+        computeArgs[0].Type=D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;computeArgs[0].Constant.RootParameterIndex=0;computeArgs[0].Constant.DestOffsetIn32BitValues=4;computeArgs[0].Constant.Num32BitValuesToSet=1;
+        computeArgs[1].Type=D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC computeSig{};computeSig.ByteStride=32;computeSig.NumArgumentDescs=2;computeSig.pArgumentDescs=computeArgs;
+        check(dev->CreateCommandSignature(&computeSig,root.get(),OUT(computeSignature)),"indirect dispatch signature");
+    }
+    std::vector<Obj<ID3D12CommandAllocator>> workerAllocators;workerAllocators.reserve(workerCount);
+    std::vector<Obj<ID3D12GraphicsCommandList>> workerLists;workerLists.reserve(workerCount);
+    for(UINT worker=0;worker<workerCount;++worker){
+        workerAllocators.emplace_back();check(dev->CreateCommandAllocator(qd.Type,OUT(workerAllocators.back())),"worker allocator");
+        workerLists.emplace_back();
+#ifdef DEMO_XBOX
+        D3D12XBOX_COMMAND_LIST_DESC workerDesc{};workerDesc.Type=qd.Type;
+        workerDesc.Flags=D3D12XBOX_COMMAND_LIST_FLAG_DISABLE_AUTOMATIC_KICKOFFS|D3D12XBOX_COMMAND_LIST_FLAG_ENABLE_IB_CHAINING;
+        check(dev->CreateCommandListX(&workerDesc,workerAllocators.back().get(),nullptr,OUT(workerLists.back())),"worker command list");
+#else
+        check(dev->CreateCommandList(0,qd.Type,workerAllocators.back().get(),nullptr,OUT(workerLists.back())),"worker command list");
+#endif
+        check(workerLists.back()->Close(),"worker initial close");
+    }
     std::printf("READY blocks=%u resolution=%ux%u setup_ms=%.3f cs_pso_ms=%.3f gfx_pso_ms=%.3f\n",count,W,H,ms(start),computePsoMs,graphicsPsoMs);std::fflush(stdout);
     std::vector<double> samples;double recordTotal=0,submitTotal=0,presentTotal=0,updateTotal=0,computeTotal=0,graphicsTotal=0;
     UINT presentCount=0;uint64_t descriptorCopies=0,drawCalls=0,queueHandoffs=0;
+    uint64_t indirectCommands=0,commandLists=0,aliasPasses=0;
     double queueHandoffTotal=0;
     auto updateDescriptors=[&](UINT tick){
         if(!mode.churn)return;
@@ -477,8 +557,8 @@ static int run(unsigned frames,unsigned workload) {
             dev->CreateShaderResourceView(tags.get(),&tagView,sourceAt(csBase+4));
             dev->CopyDescriptorsSimple(srvCount,cpuAt(baseSlots+j*srvCount),sourceAt(csBase),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
-        for(UINT j=0;j<chunkDraws;++j)dev->CopyDescriptorsSimple(srvCount,cpuAt(baseSlots+(workload+j)*srvCount),sourceAt(gfxBase),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        descriptorCopies+=uint64_t(workload+chunkDraws)*srvCount;
+        for(UINT j=0;j<drawChunks;++j)dev->CopyDescriptorsSimple(srvCount,cpuAt(baseSlots+(workload+j)*srvCount),sourceAt(gfxBase),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        descriptorCopies+=uint64_t(workload+drawChunks)*srvCount;
     };
     auto updateBlocks=[&](UINT tick){
         for(UINT k=0;k<64;++k)blocks[k].mat=float((k+tick)%6);
@@ -487,6 +567,7 @@ static int run(unsigned frames,unsigned workload) {
         #endif
         void* p=nullptr;check(blockBuffer->Map(0,nullptr,&p),"dynamic blocks map");std::memcpy(p,blocks.data(),64*sizeof(Block));blockBuffer->Unmap(0,nullptr);
     };
+    struct Params{float angle;UINT tick,objects,mode,dispatchIndex,commandIndex;};
     wchar_t reflectFlag[4]{};const bool reflections=!(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_REFLECTIONS",reflectFlag,4)==1 && reflectFlag[0]==L'0');
     wchar_t captureOpt[16]{};UINT captureEvery=0;
     if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_CAPTURE_EVERY",captureOpt,16))captureEvery=static_cast<UINT>(_wtoi(captureOpt));
@@ -496,6 +577,36 @@ static int run(unsigned frames,unsigned workload) {
         updateBlocks(i);updateDescriptors(i);const double updateTime=ms(frameStart);
         check(alloc->Reset(),"allocator reset");check(l->Reset(alloc.get(),nullptr),"list reset");
         ID3D12DescriptorHeap* heaps[]={views.get()};l->SetDescriptorHeaps(1,heaps);
+        std::vector<std::exception_ptr> workerFailures(workerCount);
+        std::vector<std::thread> recorders;recorders.reserve(workerCount);
+        // Each recorder owns one allocator and writes a disjoint GPU marker.
+        for(UINT worker=0;worker<workerCount;++worker){
+            recorders.emplace_back([&,worker]{
+                try{
+#ifdef DEMO_XBOX
+                    if(useUmaBlocks){
+                        const UINT first=worker*64/workerCount;
+                        const UINT end=(worker+1)*64/workerCount;
+                        std::memcpy(static_cast<Block*>(blockCpu)+first,blocks.data()+first,(end-first)*sizeof(Block));
+                    }
+#endif
+                    check(workerAllocators[worker]->Reset(),"worker allocator reset");
+                    auto* workerList=workerLists[worker].get();
+                    check(workerList->Reset(workerAllocators[worker].get(),nullptr),"worker list reset");
+                    workerList->SetDescriptorHeaps(1,heaps);
+                    workerList->SetComputeRootSignature(root.get());workerList->SetPipelineState(compute.get());
+                    workerList->SetComputeRootDescriptorTable(2,gpuAt(uavBase));
+                    for(UINT bind=0;bind<4;++bind){
+                        const UINT slot=mode.churn?baseSlots+(workload+(worker*4+bind)%drawChunks)*srvCount:csBase;
+                        workerList->SetComputeRootDescriptorTable(1,gpuAt(slot));
+                    }
+                    Params workerParams{0.68f+float(i)*.004f,i,count,static_cast<UINT>(nodes.size()),kWorkerProducerFlag|worker,checkLayout.workerWord};
+                    workerList->SetComputeRoot32BitConstants(0,6,&workerParams,0);workerList->Dispatch(1,1,1);
+                    check(workerList->Close(),"worker list close");
+                }catch(...){workerFailures[worker]=std::current_exception();}
+            });
+        }
+        if(workerCount){D3D12_RESOURCE_BARRIER workerBarrier{};workerBarrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;workerBarrier.UAV.pResource=rayBuffer.get();l->ResourceBarrier(1,&workerBarrier);}
 #ifdef DEMO_XBOX
         if(presentMode && i>0)transition(l.get(),color.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
 #endif
@@ -504,7 +615,7 @@ static int run(unsigned frames,unsigned workload) {
             l->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
             transition(l.get(),material.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
-        struct Params{float angle;UINT tick,objects,mode,dispatchIndex;} params{0.68f+float(i)*.004f,i,count,static_cast<UINT>(nodes.size())|(reflections?0x80000000u:0u),0};
+        Params params{0.68f+float(i)*.004f,i,count,static_cast<UINT>(nodes.size())|(reflections?0x80000000u:0u),0,0};
         const auto computeStart=std::chrono::steady_clock::now();
         ID3D12GraphicsCommandList* computeCommands=l.get();
         if(mode.asyncCompute){
@@ -520,7 +631,7 @@ static int run(unsigned frames,unsigned workload) {
         computeCommands->SetComputeRootSignature(root.get());computeCommands->SetPipelineState(compute.get());computeCommands->SetComputeRootDescriptorTable(2,gpuAt(uavBase));
         if(!mode.churn)computeCommands->SetComputeRootDescriptorTable(1,gpuAt(csBase));
         for(UINT j=0;j<workload;++j){
-            params.dispatchIndex=j;computeCommands->SetComputeRoot32BitConstants(0,5,&params,0);
+            params.dispatchIndex=j;params.commandIndex=0;computeCommands->SetComputeRoot32BitConstants(0,6,&params,0);
             if(mode.churn)computeCommands->SetComputeRootDescriptorTable(1,gpuAt(baseSlots+j*srvCount));
             computeCommands->Dispatch(4,4,1);D3D12_RESOURCE_BARRIER ub{};ub.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;computeCommands->ResourceBarrier(1,&ub);
         }
@@ -534,22 +645,83 @@ static int run(unsigned frames,unsigned workload) {
             transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,1);
             transition(l.get(),args.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         }
+        if(mode.hdrAlias){
+            l->SetComputeRootSignature(root.get());l->SetPipelineState(compute.get());
+            l->SetComputeRootDescriptorTable(1,gpuAt(csBase));l->SetComputeRootDescriptorTable(2,gpuAt(uavBase));
+            Params aliasParams=params;aliasParams.dispatchIndex=kAliasWriterFlag;
+            l->SetComputeRoot32BitConstants(0,6,&aliasParams,0);l->Dispatch(4,4,1);
+            D3D12_RESOURCE_BARRIER aliasBarrier{};aliasBarrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;aliasBarrier.UAV.pResource=aliasTexture.get();l->ResourceBarrier(1,&aliasBarrier);
+            transition(l.get(),aliasTexture.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,0);
+            transition(l.get(),aliasTexture.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,1);
+            aliasParams.dispatchIndex=kAliasSampleFlag;aliasParams.commandIndex=checkLayout.aliasSampleWord;
+            l->SetComputeRoot32BitConstants(0,6,&aliasParams,0);l->Dispatch(4,4,1);
+            D3D12_RESOURCE_BARRIER sampleBarrier{};sampleBarrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;sampleBarrier.UAV.pResource=rayBuffer.get();l->ResourceBarrier(1,&sampleBarrier);
+            const auto aliasNext=(i+1==frames)?D3D12_RESOURCE_STATE_COPY_SOURCE:D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            transition(l.get(),aliasTexture.get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,aliasNext,0);
+            transition(l.get(),aliasTexture.get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,aliasNext,1);
+            aliasPasses+=2;
+        }
         const double computeTime=ms(computeStart);const auto graphicsStart=std::chrono::steady_clock::now();
-        const float sky[]={.47f,.67f,.84f,1};l->ClearRenderTargetView(rt,sky,0,nullptr);l->ClearDepthStencilView(ds,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
+        const float sky[]={.47f,.67f,.84f,1};
+        if(mode.hdrAlias){const float hdrClear[]={0.886792f,2.030303f,5.25f,1};l->ClearRenderTargetView(hdrRt,hdrClear,0,nullptr);l->ClearRenderTargetView(auxiliaryRt,hdrClear,0,nullptr);}
+        else l->ClearRenderTargetView(rt,sky,0,nullptr);
+        l->ClearDepthStencilView(ds,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
         D3D12_VIEWPORT vp{0,0,float(W),float(H),0,1};D3D12_RECT rect{0,0,LONG(W),LONG(H)};
-        l->RSSetViewports(1,&vp);l->RSSetScissorRects(1,&rect);l->OMSetRenderTargets(1,&rt,FALSE,&ds);
+        l->RSSetViewports(1,&vp);l->RSSetScissorRects(1,&rect);
+        if(mode.hdrAlias){D3D12_CPU_DESCRIPTOR_HANDLE targets[]={hdrRt,auxiliaryRt};l->OMSetRenderTargets(2,targets,FALSE,&ds);}
+        else l->OMSetRenderTargets(1,&rt,FALSE,&ds);
         params.dispatchIndex=0;
-        l->SetGraphicsRootSignature(root.get());l->SetPipelineState(graphics.get());l->SetGraphicsRoot32BitConstants(0,5,&params,0);l->SetGraphicsRootDescriptorTable(1,gpuAt(gfxBase));l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        l->SetGraphicsRootSignature(root.get());l->SetPipelineState(mode.hdrAlias?hdrGraphics.get():graphics.get());l->SetGraphicsRoot32BitConstants(0,6,&params,0);l->SetGraphicsRootDescriptorTable(1,gpuAt(gfxBase));l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         if(mode.churn){
-            for(UINT j=0;j<chunkDraws;++j){
-                UINT first=count*j/chunkDraws,end=count*(j+1)/chunkDraws;
+            for(UINT j=0;j<drawChunks;++j){
+                UINT first=count*j/drawChunks,end=count*(j+1)/drawChunks;
                 l->SetGraphicsRootDescriptorTable(1,gpuAt(baseSlots+(workload+j)*srvCount));
                 l->SetGraphicsRoot32BitConstant(0,first,4);
                 l->DrawInstanced(36,end-first,0,0);++drawCalls;
             }
         }else{l->ExecuteIndirect(signature.get(),1,args.get(),0,nullptr,0);++drawCalls;}
+        if(mode.indirectBatch){
+            transition(l.get(),args.get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            l->SetComputeRootSignature(root.get());l->SetPipelineState(compute.get());l->SetComputeRootDescriptorTable(2,gpuAt(uavBase));
+            const UINT commandsPerBatch=4;
+            for(UINT first=0;first<indirectCount;first+=commandsPerBatch){
+                const UINT commandCount=std::min(commandsPerBatch,indirectCount-first);
+                for(UINT command=first;command<first+commandCount;++command){
+                    Params producer=params;producer.tick=indirectCount;producer.dispatchIndex=kIndirectProducerFlag|command;producer.commandIndex=checkLayout.indirectProducerWord;
+                    l->SetComputeRoot32BitConstants(0,6,&producer,0);
+                    const UINT table=mode.churn?baseSlots+(workload+command%drawChunks)*srvCount:csBase;
+                    l->SetComputeRootDescriptorTable(1,gpuAt(table));l->Dispatch(1,1,1);
+                    D3D12_RESOURCE_BARRIER producerBarrier{};producerBarrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;producerBarrier.UAV.pResource=args.get();l->ResourceBarrier(1,&producerBarrier);
+                }
+                transition(l.get(),args.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                Params execute=params;execute.mode|=kIndirectExecuteMode;execute.commandIndex=checkLayout.indirectExecuteWord;
+                l->SetComputeRoot32BitConstants(0,6,&execute,0);l->SetComputeRootDescriptorTable(1,gpuAt(csBase));
+                l->ExecuteIndirect(computeSignature.get(),commandCount,args.get(),UINT64(first)*32,nullptr,0);
+                D3D12_RESOURCE_BARRIER executeBarrier{};executeBarrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;executeBarrier.UAV.pResource=rayBuffer.get();l->ResourceBarrier(1,&executeBarrier);
+                transition(l.get(),args.get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            indirectCommands+=indirectCount;
+            if(mode.asyncCompute)transition(l.get(),args.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+        }else{
+            transition(l.get(),args.get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,mode.asyncCompute?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        if(mode.hdrAlias){
+            transition(l.get(),hdrColor.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            transition(l.get(),auxiliaryColor.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            l->SetComputeRootSignature(root.get());l->SetPipelineState(compute.get());l->SetComputeRootDescriptorTable(1,gpuAt(csBase));l->SetComputeRootDescriptorTable(2,gpuAt(uavBase));
+            Params marker=params;marker.dispatchIndex=kHdrMarkerFlag;marker.commandIndex=0;
+            l->SetComputeRoot32BitConstants(0,6,&marker,0);l->Dispatch(1,1,1);
+            D3D12_RESOURCE_BARRIER hdrBarriers[2]{};hdrBarriers[0].Type=hdrBarriers[1].Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;hdrBarriers[0].UAV.pResource=hdrColor.get();hdrBarriers[1].UAV.pResource=auxiliaryColor.get();l->ResourceBarrier(2,hdrBarriers);
+            transition(l.get(),hdrColor.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            transition(l.get(),auxiliaryColor.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            l->SetGraphicsRootSignature(root.get());l->SetPipelineState(resolveGraphics.get());l->SetGraphicsRoot32BitConstants(0,6,&params,0);
+            l->SetGraphicsRootDescriptorTable(1,gpuAt(gfxBase));l->OMSetRenderTargets(1,&rt,FALSE,nullptr);l->DrawInstanced(3,1,0,0);++drawCalls;++aliasPasses;
+            if(i+1<frames){
+                transition(l.get(),hdrColor.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+                transition(l.get(),auxiliaryColor.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            }
+        }
         const double graphicsTime=ms(graphicsStart);
-        transition(l.get(),args.get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,mode.asyncCompute?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if(checkpoint){
             transition(l.get(),color.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
             D3D12_TEXTURE_COPY_LOCATION a{},b{};a.pResource=color.get();a.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;b.pResource=readback.get();b.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;b.PlacedFootprint=fp;
@@ -574,6 +746,27 @@ static int run(unsigned frames,unsigned workload) {
             copy(color.get(),0,readback.get(),fp);copy(pat.get(),1,patternReadback.get(),pfp);
             transition(l.get(),rayBuffer.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
             l->CopyBufferRegion(rayReadback.get(),0,rayBuffer.get(),0,rayBytes);
+            if(mode.indirectBatch){
+                const auto argsState=mode.asyncCompute?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                transition(l.get(),args.get(),argsState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                l->CopyBufferRegion(argsReadback.get(),0,args.get(),0,argsBytes);
+            }
+            if(mode.hdrAlias){
+                transition(l.get(),hdrColor.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(l.get(),auxiliaryColor.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                D3D12_TEXTURE_COPY_LOCATION hdrSrc{},hdrDst{},auxSrc{},auxDst{};
+                hdrSrc.pResource=hdrColor.get();hdrSrc.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                hdrDst.pResource=hdrReadback.get();hdrDst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;hdrDst.PlacedFootprint=hdrSampleFootprint;
+                auxSrc.pResource=auxiliaryColor.get();auxSrc.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                auxDst.pResource=auxiliaryReadback.get();auxDst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;auxDst.PlacedFootprint=hdrSampleFootprint;
+                D3D12_BOX sampleBox{0,0,0,4,4,1};
+                l->CopyTextureRegion(&hdrDst,0,0,0,&hdrSrc,&sampleBox);l->CopyTextureRegion(&auxDst,0,0,0,&auxSrc,&sampleBox);
+                for(UINT mip=0;mip<2;++mip){
+                    D3D12_TEXTURE_COPY_LOCATION aliasSrc{},aliasDst{};aliasSrc.pResource=aliasTexture.get();aliasSrc.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;aliasSrc.SubresourceIndex=mip;
+                    aliasDst.pResource=aliasReadback.get();aliasDst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;aliasDst.PlacedFootprint=aliasFootprints[mip];
+                    l->CopyTextureRegion(&aliasDst,0,0,0,&aliasSrc,nullptr);
+                }
+            }
 #ifdef DEMO_XBOX
             if(presentMode)transition(l.get(),color.get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
 #endif
@@ -583,16 +776,23 @@ static int run(unsigned frames,unsigned workload) {
             if(presentMode)transition(l.get(),color.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);
 #endif
         }
-        check(l->Close(),"close");double record=ms(frameStart);auto submitStart=std::chrono::steady_clock::now();
+        check(l->Close(),"close");
+        for(auto& recorder:recorders)recorder.join();
+        for(const auto& failure:workerFailures)if(failure)std::rethrow_exception(failure);
+        double record=ms(frameStart);auto submitStart=std::chrono::steady_clock::now();
         double handoffMs=0;
         if(mode.asyncCompute){
             auto handoffStart=std::chrono::steady_clock::now();
             ID3D12CommandList* computeLists[]={computeList.get()};computeQueue->ExecuteCommandLists(1,computeLists);
+            ++commandLists;
             check(computeQueue->Signal(computeFence.get(),i+1),"compute signal");
             check(q->Wait(computeFence.get(),i+1),"direct wait on compute");
             handoffMs=ms(handoffStart);++queueHandoffs;
         }
-        ID3D12CommandList* lists[]={l.get()};q->ExecuteCommandLists(1,lists);
+        std::vector<ID3D12CommandList*> lists;lists.reserve(workerCount+1);
+        for(auto& workerList:workerLists)lists.push_back(workerList.get());
+        lists.push_back(l.get());q->ExecuteCommandLists(static_cast<UINT>(lists.size()),lists.data());
+        commandLists+=lists.size();
         double presentMs=0.0;
         if(presentMode){
             auto presStart=std::chrono::steady_clock::now();
@@ -652,9 +852,61 @@ static int run(unsigned frames,unsigned workload) {
         if(checks[4*idx+2]!=reflected)++reflectionBad;
     }
     UINT descriptorBad=0;
-    for(UINT j=0;j<workload;++j)descriptorBad+=checks[kRayCheckBytes/4+j]!=tagValue(mode.churn?((frames-1)%2)*workload+j:0);
+    for(UINT j=0;j<workload;++j)descriptorBad+=checks[checkLayout.descriptorWord+j]!=tagValue(mode.churn?((frames-1)%2)*workload+j:0);
+    UINT indirectBad=0,aliasBad=0;
+    for(UINT command=0;command<indirectCount;++command){
+        indirectBad+=checks[checkLayout.indirectProducerWord+command]!=(kIndirectProducerMagic^command);
+        indirectBad+=checks[checkLayout.indirectExecuteWord+command]!=(kIndirectExecuteMagic^command);
+    }
+    if(mode.hdrAlias){
+        for(UINT y=0;y<kAliasMip0Width;++y)for(UINT x=0;x<kAliasMip0Width;++x){
+            const UINT index=x+y*kAliasMip0Width;
+            aliasBad+=checks[checkLayout.aliasSampleWord+index]!=aliasMip0Value(x,y);
+        }
+        for(UINT y=0;y<kAliasMip1Width;++y)for(UINT x=0;x<kAliasMip1Width;++x){
+            const UINT index=x+y*kAliasMip1Width;
+            aliasBad+=checks[checkLayout.aliasSampleWord+kAliasMip0Width*kAliasMip0Width+index]!=aliasMip1Value(x,y);
+        }
+    }
+    for(UINT worker=0;worker<workerCount;++worker)indirectBad+=checks[checkLayout.workerWord+worker]!=(kWorkerMagic^worker);
     rayReadback->Unmap(0,nullptr);
+    if(mode.indirectBatch){
+        check(argsReadback->Map(0,nullptr,&mapped),"indirect args map");
+        const auto* commandData=static_cast<const UINT*>(mapped);
+        for(UINT command=0;command<indirectCount;++command){
+            const UINT base=command*8;
+            indirectBad+=commandData[base]!=command||commandData[base+1]!=1||commandData[base+2]!=1||commandData[base+3]!=1;
+        }
+        argsReadback->Unmap(0,nullptr);
+    }
+    if(mode.hdrAlias){
+        check(aliasReadback->Map(0,nullptr,&mapped),"alias texture map");
+        const auto* aliasData=static_cast<const uint8_t*>(mapped);
+        for(UINT y=0;y<kAliasMip0Width;++y)for(UINT x=0;x<kAliasMip0Width;++x){
+            UINT value=0;std::memcpy(&value,aliasData+aliasFootprints[0].Offset+y*aliasFootprints[0].Footprint.RowPitch+x*4,4);
+            aliasBad+=value!=aliasMip0Value(x,y);
+        }
+        for(UINT y=0;y<kAliasMip1Width;++y)for(UINT x=0;x<kAliasMip1Width;++x){
+            UINT value=0;std::memcpy(&value,aliasData+aliasFootprints[1].Offset+y*aliasFootprints[1].Footprint.RowPitch+x*4,4);
+            aliasBad+=value!=aliasMip1Value(x,y);
+        }
+        aliasReadback->Unmap(0,nullptr);
+        check(hdrReadback->Map(0,nullptr,&mapped),"HDR sample map");
+        const auto* hdrData=static_cast<const uint8_t*>(mapped);
+        check(auxiliaryReadback->Map(0,nullptr,&mapped),"auxiliary sample map");
+        const auto* auxData=static_cast<const uint8_t*>(mapped);
+        for(UINT y=0;y<4;++y)for(UINT x=0;x<4;++x){
+            uint16_t hdr[4]{},aux[4]{};
+            std::memcpy(hdr,hdrData+y*256+x*8,sizeof(hdr));std::memcpy(aux,auxData+y*256+x*8,sizeof(aux));
+            const uint16_t hdrRed[4]={0x3000,0x3200,0x3400,0x3500};
+            aliasBad+=hdr[0]!=hdrRed[x]||hdr[1]!=uint16_t(0x3400+y*0x100)||hdr[2]!=0x3800||hdr[3]!=0x3c00;
+            aliasBad+=aux[0]!=uint16_t(0x3800+x*0x80)||aux[1]!=uint16_t(0x3a00+y*0x80)||aux[2]!=0x3400||aux[3]!=0x3c00;
+        }
+        auxiliaryReadback->Unmap(0,nullptr);hdrReadback->Unmap(0,nullptr);
+    }
     std::printf("DESCRIPTOR_CHECK errors=%u dispatch_tags=%u copied_slots=%llu draws=%llu heap_slots=%u\n",descriptorBad,workload,static_cast<unsigned long long>(descriptorCopies),static_cast<unsigned long long>(drawCalls),heapSlots);
+    std::printf("INDIRECT_CHECK errors=%u commands=%llu workers=%u\n",indirectBad,static_cast<unsigned long long>(indirectCommands),workerCount);
+    std::printf("ALIAS_CHECK errors=%u passes=%llu\n",aliasBad,static_cast<unsigned long long>(aliasPasses));
     std::printf("BVH_CHECK ray_errors=%u reflection_errors=%u dynamic_errors=%u total=1024 previous_tick_matches=%u initial_material_matches=%u (first64)\n",rayBad,reflectionBad,dynamicBad,previousMatches,initialMatches);
     check(patternReadback->Map(0,nullptr,&mapped),"pattern map");UINT bad=0,zeros=0;
     for(UINT y=0;y<32;++y) for(UINT x=0;x<32;++x){UINT val=0;std::memcpy(&val,static_cast<uint8_t*>(mapped)+pfp.Offset+y*pfp.Footprint.RowPitch+x*4,4);if(val!=((x+17*y+13*(frames-1))&255))++bad;if(val==0)++zeros;}
@@ -671,11 +923,12 @@ static int run(unsigned frames,unsigned workload) {
     const double updateAvg=n?updateTotal/n:0;
     const double computeAvg=n?computeTotal/n:0;
     const double graphicsAvg=n?graphicsTotal/n:0;
-    const bool passed=!(bad||rayBad||reflectionBad||dynamicBad||descriptorBad||changed<1000||(presentMode&&presentCount!=frames)||(mode.asyncCompute&&queueHandoffs!=frames));
+    const bool passed=!(bad||rayBad||reflectionBad||dynamicBad||descriptorBad||indirectBad||aliasBad||changed<1000||(presentMode&&presentCount!=frames)||(mode.asyncCompute&&queueHandoffs!=frames));
     std::printf("PRESENT_CHECK presents=%u uma_color_rt=%u\n",presentCount,useUmaColorRt?1u:0u);
     std::printf("QUEUE_CHECK async=%u handoffs=%llu handoff_avg_ms=%.3f\n",mode.asyncCompute?1u:0u,static_cast<unsigned long long>(queueHandoffs),n?queueHandoffTotal/n:0);
     std::printf("RESULT frames=%u measured=%zu median_ms=%.3f p95_ms=%.3f record_avg_ms=%.3f submit_avg_ms=%.3f pattern_bad=%u non_sky=%u hash=%016llx\n",frames,samples.size(),medianMs,p95Ms,recordAvg,submitAvg,bad,changed,static_cast<unsigned long long>(hash));
     std::printf("PHASE update_avg_ms=%.3f compute_avg_ms=%.3f graphics_avg_ms=%.3f present_avg_ms=%.3f\n",updateAvg,computeAvg,graphicsAvg,presentAvg);
+    std::printf("STRESS command_lists=%llu indirect_commands=%llu alias_passes=%llu worker_threads=%u\n",static_cast<unsigned long long>(commandLists),static_cast<unsigned long long>(indirectCommands),static_cast<unsigned long long>(aliasPasses),workerCount);
     writeDemoResult({
         mode.label,
 #ifdef DEMO_XBOX
@@ -688,7 +941,8 @@ static int run(unsigned frames,unsigned workload) {
         rayBad,reflectionBad,dynamicBad,bad,descriptorBad,changed,
         mode.churn,heapSlots,descriptorCopies,drawCalls,mode.asyncCompute,queueHandoffs,
         medianMs,p95Ms,recordAvg,submitAvg,presentAvg,updateAvg,computeAvg,graphicsAvg,n?queueHandoffTotal/n:0,
-        hash
+        hash,
+        indirectBad,aliasBad,indirectCommands,commandLists,aliasPasses,workerCount
     });
     // The mapped title CRT may not flush stdout during host teardown.
     std::fflush(stdout);

@@ -1,48 +1,46 @@
 # Xbox Voxel Demo
 
-Original deterministic voxel game workload for Windows x64 and Xbox Scarlett (GDKX). The title owns its world, shaders, resources, rendering, CPU reference calculations, and small performance/result interface. Process orchestration, telemetry collection, image comparisons, regression baselines and reports belong to the separate BoxPCXS test framework.
+Pure deterministic voxel game workload for Windows x64 and Xbox Scarlett (GDKX). This repository contains only the game source code, shaders, asset generator, CPU reference validators, and structured `result.json` interface.
 
-## Build and run
+BoxPCXS compatibility title hooks, `runner-manifest.json`, shader caches, and test outputs live in [xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner), executed by the generic [boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner).
 
-Requires Visual Studio v145, Windows SDK 10.0.28000.0, GDKX 261000, PowerShell 7 and Python 3. From this directory:
+## Build & Run
+
+Requires Visual Studio v145, Windows SDK 10.0.28000.0, GDKX 261000, PowerShell 7 and Python 3.
 
 ```powershell
-pwsh -File build.ps1
+# Build pure PC and Xbox Scarlett game binaries + shaders
+pwsh -NoProfile -File build.ps1
+
+# Standalone native Windows run
 python materials.py build/materials
-pwsh -File ../boxpcxs-test/run.ps1 -Manifest ./test-manifest.json -Translate -Mode standard
+.\build\pc\xbox-voxel-demo.exe 60 4
+
+# Run or benchmark under BoxPCXS via xbox-voxel-demo-runner + boxpcxs-runner
+pwsh -NoProfile -File ../xbox-voxel-demo-runner/build_all.ps1
+pwsh -NoProfile -File ../boxpcxs-runner/run.ps1 -Manifest ../xbox-voxel-demo-runner/runner-manifest.json -Translate -Mode standard
 ```
 
-The last command is the external test runner. It uses the sibling BoxPCXS runtime and PCSH transcoder unless overridden. No local benchmark wrapper or duplicate runner is needed. For standalone Windows rendering, run the built PC executable with the generated `materials` directory in its working directory. The Xbox executable uses the actual GDKX APIs; tests here run under BoxPCXS, not physical console hardware.
-
-## Game workloads
+## Game Workloads
 
 | Mode | Resources and work |
 |---|---|
-| standard | Ordinary buffers and textures; one indirect draw |
-| uma-buffer | CPU-backed XMem geometry buffer |
-| uma-tex-linear / uma-tex-tiled | XG-sized UMA mip texture and UMA color RT |
-| uma-linear / uma-tiled | UMA buffer and linear / 64KB_S mip texture |
-| descriptor-churn | CPU staging descriptors copied into distinct shader-visible tables; 64 chunk draws per frame |
-| uma-descriptor-churn | Descriptor churn plus UMA buffer and tiled texture |
-| async-compute | Compute queue writes mip and indirect arguments; graphics waits on its fence |
-| uma-async-compute | Cross-queue workload plus UMA buffer and tiled texture |
+| `standard` | Ordinary buffers and textures; one indirect draw |
+| `uma-buffer` | CPU-backed XMem geometry buffer |
+| `uma-tex-linear` / `uma-tex-tiled` | XG-sized UMA mip texture and UMA color RT |
+| `uma-linear` / `uma-tiled` | UMA buffer and linear / 64KB_S mip texture |
+| `descriptor-churn` | CPU staging descriptors copied into distinct shader-visible tables; 64 chunk draws per frame |
+| `uma-descriptor-churn` | Descriptor churn plus UMA buffer and tiled texture |
+| `async-compute` | Compute queue writes mip and indirect arguments; graphics waits on its fence |
+| `uma-async-compute` | Cross-queue workload plus UMA buffer and tiled texture |
+| `indirect-batch` / `uma-indirect-batch` | 32-128 GPU-generated indirect dispatches per frame, produced and executed in interleaved groups with exact argument and execution-marker readback |
+| `hdr-alias` / `uma-hdr-alias` | `R16G16B16A16_FLOAT` MRT rendering, tone-map resolve, and `R32_TYPELESS` mip alias writes sampled through `R32_FLOAT` |
+| `heavy-stress` / `uma-heavy-stress` | Async compute, indirect batches, HDR alias passes, 320 descriptor tables, and 4-8 parallel command-list recorders with UMA-backed dynamic data |
 
-The 2,026-block world uses software BVH traversal and reflections, directional lighting, BC1 GPU material sampling and BCPack decoding of six SDK-generated formats. Dynamic geometry material values, 1,024 vertical rays, 1,024 reflected rays, mip texels and last-frame per-dispatch descriptor tags are independently validated. Descriptor churn changes the tag SRV each frame, uses distinct tables per dispatch, and draws exactly the same world as the single-draw path. Async modes exercise ordered compute-to-graphics handoffs, not concurrent-frame GPU overlap.
+The 2,026-block world uses software BVH traversal and reflections, directional lighting, BC1 GPU material sampling and BCPack decoding of six SDK-generated formats. Dynamic geometry material values, 1,024 vertical rays, 1,024 reflected rays, mip texels, per-dispatch descriptor tags, indirect dispatch arguments/markers, and typed alias + HDR MRT values are validated against exact CPU references.
 
-Optional flags through the external runner: `-Present` (foreground PresentX / DXGI), `-StreamingHook` (UMA buffer CPU/GPU alias mapping), `-DisplayProbe`, `-UmaInitialCommon`, `-NoReflection`, `-ApiProbe default-device|standard-list|committed-rt`. Use `-Frames` and `-Dispatches` to control the workload; for example:
+## Title Interface
 
-```powershell
-pwsh -File ../boxpcxs-test/run.ps1 -Manifest ./test-manifest.json -Mode uma-descriptor-churn -Frames 1200 -Dispatches 32 -Profile Performance
-pwsh -File ../boxpcxs-test/run.ps1 -Manifest ./test-manifest.json -Mode uma-async-compute -Frames 120 -Dispatches 32 -Profile Performance
-```
-
-## Title interface
-
-- `test-manifest.json` describes build inputs, external dependencies, selectable workloads and required evidence.
-- `workload.h` validates the game-side mode. `performance_abi.h` defines the V1 structured result (`result.json`): selected workload, GPU checks, operation counts, frame timing and final image hash. It is an additive JSON wire contract, not a new BoxPCXS export. Nonzero errors, missing result output or incomplete presentation/handoffs fail the title.
-- The title emits actual PID, frame timings and requested GPU screenshots, without reading external process counters. Screenshot and final readback frames are excluded from timing statistics.
-- `title_hooks.cpp` implements the existing public title hooks for XMem, CPU ISA callback, FFX resolution state, streaming globals and display allocation. It records only lifecycle evidence; it does not parse private runtime audit rings, collect compatibility-layer telemetry or generate reports. Raw runtime audit CSV collection is now an external-framework responsibility.
-
-Native account initialization uses XUser without logging account identifiers or credentials. Software BVH is not hardware DXR; the GDKX RayQuery compiler limitation remains deferred. FFX registration is not actual FSR dispatch. This is a deterministic game workload, not a full interactive voxel game.
-
-Historical measurements are archived outside this repository in the test framework (`docs/VOXEL_DEMO_HISTORY.md`) and BoxPCXS development audit. SDK files, runtime binaries, generated shader/asset data and results are not checked in.
+- `workload.h` & `stress_passes.h` define game-side workload selection and stress passes.
+- `performance_abi.h` defines the V1 structured result (`result.json`): selected workload, GPU checks (`ray_errors`, `reflection_errors`, `dynamic_errors`, `pattern_errors`, `descriptor_errors`, `indirect_errors`, `alias_errors`), operation counts, frame timing, and final image hash.
+- `hook_client.h` defines the optional game-side cooperative hook ABI (no-op when `PC_COMPAT_TITLE_HOOKS_DLL` is unset; implemented externally by `xbox-voxel-demo-runner`).

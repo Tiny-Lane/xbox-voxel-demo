@@ -1,7 +1,9 @@
 // Deterministic procedural block world. Original assets and shaders.
-cbuffer Params : register(b0) { float angle; uint tick; uint objects; uint mode; uint dispatchIndex; };
+cbuffer Params : register(b0) { float angle; uint tick; uint objects; uint mode; uint dispatchIndex; uint commandIndex; };
 Texture2D<uint> pattern : register(t0);
 StructuredBuffer<float4> blocks : register(t1);
+Texture2D<float> aliasSample : register(t5);
+Texture2D<float4> hdrSource : register(t6);
 RWTexture2D<uint> outputPattern : register(u0);
 RWByteAddressBuffer arguments : register(u1);
 struct Node {float3 lo;uint escape;float3 hi;uint block;};
@@ -9,7 +11,11 @@ StructuredBuffer<Node> nodes : register(t2);
 Texture2D<float4> material : register(t3);
 RWByteAddressBuffer rayCheck : register(u2);
 StructuredBuffer<uint> descriptorTag : register(t4);
-#define DEMO_RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),RootConstants(num32BitConstants=5,b0),DescriptorTable(SRV(t0,numDescriptors=5)),DescriptorTable(UAV(u0,numDescriptors=3))"
+RWTexture2D<uint> aliasMip0 : register(u3);
+RWTexture2D<uint> aliasMip1 : register(u4);
+RWTexture2D<float4> hdrTarget : register(u5);
+RWTexture2D<float4> auxiliaryTarget : register(u6);
+#define DEMO_RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),RootConstants(num32BitConstants=6,b0),DescriptorTable(SRV(t0,numDescriptors=7)),DescriptorTable(UAV(u0,numDescriptors=7))"
 
 // Stackless traversal of actual scene bounds. The escape index skips a subtree.
 // No vendor instruction or hardware DXR is implied by this software path.
@@ -21,7 +27,7 @@ uint traceVoxel(float3 origin,float3 direction) {
     float3 inv=1.0/d;
     float closest=1000.0;
     uint hit=0, index=0;
-    [loop] while(index<(mode&0x7fffffffu)) {
+    [loop] while(index<(mode&0x1fffffffu)) {
         Node n=nodes[index];
         float3 a=(n.lo-origin)*inv,b=(n.hi-origin)*inv;
         float3 enter=min(a,b),leave=max(a,b);
@@ -40,6 +46,47 @@ uint traceVoxel(float3 origin,float3 direction) {
 [RootSignature(DEMO_RS)]
 [numthreads(8,8,1)]
 void CS(uint3 p:SV_DispatchThreadID) {
+    if (mode&0x40000000u) {
+        if (all(p==0)) rayCheck.Store((commandIndex+dispatchIndex)*4,0xecec7000u^dispatchIndex);
+        return;
+    }
+    if (dispatchIndex&0x80000000u) {
+        uint slot=dispatchIndex&0x7fffffffu;
+        if (all(p==0)) {
+            arguments.Store(slot*32,slot);
+            arguments.Store4(slot*32+4,uint4(1,1,1,0));
+            rayCheck.Store((commandIndex+slot)*4,0x1d1ec700u^slot);
+        }
+        return;
+    }
+    if (dispatchIndex&0x40000000u) {
+        uint slot=dispatchIndex&0x3fffffffu;
+        if (all(p==0)) rayCheck.Store((commandIndex+slot)*4,0x57a77000u^slot);
+        return;
+    }
+    if (dispatchIndex&0x20000000u) {
+        if (p.x<32 && p.y<32) aliasMip0[p.xy]=0x3f000000u+((p.x+p.y*32u)<<12);
+        if (p.x<16 && p.y<16) aliasMip1[p.xy]=0x3f400000u+((p.x+p.y*16u)<<11);
+        return;
+    }
+    if (dispatchIndex&0x10000000u) {
+        if (p.x<32 && p.y<32) {
+            uint i=p.x+p.y*32;
+            rayCheck.Store((commandIndex+i)*4,asuint(aliasSample.Load(int3(p.xy,0))));
+            if (p.x<16 && p.y<16) {
+                uint j=p.x+p.y*16;
+                rayCheck.Store((commandIndex+1024+j)*4,asuint(aliasSample.Load(int3(p.xy,1))));
+            }
+        }
+        return;
+    }
+    if (dispatchIndex&0x08000000u) {
+        if (p.x<4 && p.y<4) {
+            hdrTarget[p.xy]=float4(0.125+0.0625*p.x,0.25+0.0625*p.y,0.5,1.0);
+            auxiliaryTarget[p.xy]=float4(0.5+0.0625*p.x,0.75+0.0625*p.y,0.25,1.0);
+        }
+        return;
+    }
     if (p.x<32 && p.y<32) {
         outputPattern[p.xy]=(p.x+17*p.y+13*tick)&255;
         uint i=p.x+p.y*32;
@@ -75,7 +122,7 @@ VOut VS(uint v:SV_VertexID,uint instance:SV_InstanceID) {
     return o;
 }
 [RootSignature(DEMO_RS)]
-float4 PS(VOut i):SV_Target {
+float4 shadeVoxel(VOut i) {
     float3 colors[6]={float3(.33,.63,.19),float3(.46,.29,.16),float3(.48,.49,.52),
         float3(.31,.20,.09),float3(.15,.47,.18),float3(.16,.50,.76)};
     float3 n=normalize(i.normal);
@@ -95,4 +142,28 @@ float4 PS(VOut i):SV_Target {
     }
     float fog=saturate((length(i.world-float3(24*cos(angle),20,24*sin(angle)))-18)/35);
     return float4(lerp(c,float3(.47,.67,.84),fog),1);
+}
+[RootSignature(DEMO_RS)]
+float4 PS(VOut i):SV_Target { return shadeVoxel(i); }
+struct HdrOut { float4 color:SV_Target0; float4 auxiliary:SV_Target1; };
+[RootSignature(DEMO_RS)]
+HdrOut PSHDR(VOut i) {
+    HdrOut o;
+    o.color=shadeVoxel(i)*2.0;
+    float3 n=normalize(i.normal);
+    o.auxiliary=float4(n*0.5+0.5,1.0);
+    return o;
+}
+struct ResolveOut { float4 pos:SV_Position; };
+[RootSignature(DEMO_RS)]
+ResolveOut VSResolve(uint vertex:SV_VertexID) {
+    float2 positions[3]={float2(-1,-1),float2(-1,3),float2(3,-1)};
+    ResolveOut o;
+    o.pos=float4(positions[vertex],0,1);
+    return o;
+}
+[RootSignature(DEMO_RS)]
+float4 PSResolve(float4 position:SV_Position):SV_Target {
+    float3 hdr=hdrSource.Load(int3(int2(position.xy),0)).rgb;
+    return float4(hdr/(1.0+hdr),1.0);
 }
