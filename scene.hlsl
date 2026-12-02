@@ -1,9 +1,12 @@
 // Deterministic procedural block world. Original assets and shaders.
 cbuffer Params : register(b0) { float angle; uint tick; uint objects; uint mode; uint dispatchIndex; uint commandIndex; };
+cbuffer FrameSceneCBV : register(b1) { float4 sunDirAndScale; uint frameTick; uint streamGen; uint feedbackCarry; uint frameSalt; };
+cbuffer ChunkMaterialCBV : register(b2) { uint chunkId; uint detailFlags; uint chunkSalt; uint chunkPad; };
 Texture2D<uint> pattern : register(t0);
 StructuredBuffer<float4> blocks : register(t1);
 Texture2D<float> aliasSample : register(t5);
 Texture2D<float4> hdrSource : register(t6);
+Texture2D<uint> streamDetailTex : register(t7);
 RWTexture2D<uint> outputPattern : register(u0);
 RWByteAddressBuffer arguments : register(u1);
 struct Node {float3 lo;uint escape;float3 hi;uint block;};
@@ -15,7 +18,7 @@ RWTexture2D<uint> aliasMip0 : register(u3);
 RWTexture2D<uint> aliasMip1 : register(u4);
 RWTexture2D<float4> hdrTarget : register(u5);
 RWTexture2D<float4> auxiliaryTarget : register(u6);
-#define DEMO_RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),RootConstants(num32BitConstants=6,b0),DescriptorTable(SRV(t0,numDescriptors=7)),DescriptorTable(UAV(u0,numDescriptors=7))"
+#define DEMO_RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),RootConstants(num32BitConstants=6,b0),DescriptorTable(SRV(t0,numDescriptors=8)),DescriptorTable(UAV(u0,numDescriptors=7)),DescriptorTable(CBV(b1,numDescriptors=2))"
 
 // Stackless traversal of actual scene bounds. The escape index skips a subtree.
 // No vendor instruction or hardware DXR is implied by this software path.
@@ -47,7 +50,7 @@ uint traceVoxel(float3 origin,float3 direction) {
 [numthreads(8,8,1)]
 void CS(uint3 p:SV_DispatchThreadID) {
     if (mode&0x40000000u) {
-        if (all(p==0)) rayCheck.Store((commandIndex+dispatchIndex)*4,0xecec7000u^dispatchIndex);
+        if (all(p==0)) rayCheck.Store((commandIndex+dispatchIndex)*4,0xecec7000u^dispatchIndex^(tick<<12));
         return;
     }
     if (dispatchIndex&0x80000000u) {
@@ -55,18 +58,18 @@ void CS(uint3 p:SV_DispatchThreadID) {
         if (all(p==0)) {
             arguments.Store(slot*32,slot);
             arguments.Store4(slot*32+4,uint4(1,1,1,0));
-            rayCheck.Store((commandIndex+slot)*4,0x1d1ec700u^slot);
+            rayCheck.Store((commandIndex+slot)*4,0x1d1ec700u^slot^(tick<<12));
         }
         return;
     }
     if (dispatchIndex&0x40000000u) {
         uint slot=dispatchIndex&0x3fffffffu;
-        if (all(p==0)) rayCheck.Store((commandIndex+slot)*4,0x57a77000u^slot);
+        if (all(p==0)) rayCheck.Store((commandIndex+slot)*4,0x57a77000u^slot^(tick<<12));
         return;
     }
     if (dispatchIndex&0x20000000u) {
-        if (p.x<32 && p.y<32) aliasMip0[p.xy]=0x3f000000u+((p.x+p.y*32u)<<12);
-        if (p.x<16 && p.y<16) aliasMip1[p.xy]=0x3f400000u+((p.x+p.y*16u)<<11);
+        if (p.x<32 && p.y<32) aliasMip0[p.xy]=0x3f000000u+((p.x+p.y*32u)<<12)+(tick&0xfffu);
+        if (p.x<16 && p.y<16) aliasMip1[p.xy]=0x3f400000u+((p.x+p.y*16u)<<11)+(tick&0x7ffu);
         return;
     }
     if (dispatchIndex&0x10000000u) {
@@ -96,7 +99,8 @@ void CS(uint3 p:SV_DispatchThreadID) {
     }
     if (all(p==0)) {
         arguments.Store4(0,uint4(36,objects,0,0));
-        rayCheck.Store(16384+dispatchIndex*4,descriptorTag[0]);
+        uint cbvTag = (frameSalt & 0xfffu) ^ ((chunkSalt & 0xffu) << 4);
+        rayCheck.Store((commandIndex+dispatchIndex)*4,descriptorTag[0]^(tick<<12)^cbvTag);
     }
 }
 static const float3 corners[8] = {
@@ -126,13 +130,18 @@ float4 shadeVoxel(VOut i) {
     float3 colors[6]={float3(.33,.63,.19),float3(.46,.29,.16),float3(.48,.49,.52),
         float3(.31,.20,.09),float3(.15,.47,.18),float3(.16,.50,.76)};
     float3 n=normalize(i.normal);
-    float ndl=max(dot(n,normalize(float3(-.45,.85,-.25))),0);
+    float ndl=max(dot(n,normalize(sunDirAndScale.xyz)),0);
     uint2 uv=uint2(abs(i.world.xz)*12.0+abs(i.world.y)*5.0)&31;
     float p=float(pattern.Load(int3(uv,0)))/255.0;
     float tex=lerp(.74,1.0,p);
     float ao=lerp(.78,1.0,saturate((i.world.y+1)/7));
     float3 albedo=material.Load(int3(uint2(abs(i.world.xz)*8.0)&255,0)).rgb;
-    float3 c=colors[min(i.mat,5)]*tex*ao*(.32+.68*ndl)*lerp(.55,1.0,albedo);
+    float detailMod=1.0;
+    if((detailFlags&1u)!=0u){
+        uint dt=streamDetailTex.Load(int3(uv,0));
+        detailMod=lerp(0.95,1.0,float(dt&255u)/255.0);
+    }
+    float3 c=colors[min(i.mat,5)]*tex*ao*(.32+.68*ndl)*lerp(.55,1.0,albedo)*detailMod*sunDirAndScale.w;
     if((mode&0x80000000u)!=0 && i.mat==5 && n.y>.5){
         float3 incident=normalize(i.world-float3(24*cos(angle),20,24*sin(angle)));
         uint hit=traceVoxel(i.world+n*.025,reflect(incident,n));

@@ -33,6 +33,21 @@ struct WorkloadMode {
     UINT indirectCount(UINT workload)const{return indirectBatch?std::clamp(workload*8u,32u,128u):0u;}
     UINT workerCount(UINT workload)const{return multiList?std::clamp(workload,4u,8u):0u;}
     UINT drawChunkCount()const{return multiList?320u:64u;}
+    // Realistic multi-table cluster, streaming lifecycle, and ownership cadence shared by PC and Xbox.
+    UINT staticDrawChunkCount()const{return churn?(multiList?80u:16u):0u;}
+    UINT streamingDrawChunkCount()const{return churn?(multiList?64u:16u):0u;}
+    UINT compactClusterCount()const{return churn?(multiList?32u:16u):0u;}
+    UINT staticCompactCount()const{return churn?8u:0u;}
+    UINT wideClusterCount()const{return churn?(multiList?24u:12u):0u;}
+    UINT staticWideCount()const{return churn?4u:0u;}
+    UINT streamingWideCount()const{return churn?(multiList?4u:2u):0u;}
+    UINT atlasBatchCount()const{return churn?(multiList?16u:8u):0u;}
+    UINT staticAtlasCount()const{return churn?(multiList?4u:2u):0u;}
+    UINT streamingAtlasCount()const{return churn?(multiList?4u:2u):0u;}
+    UINT streamEpochFrames()const{return 8u;}
+    UINT ownershipEpochFrames()const{return 6u;}
+    UINT biomeUpdateFrames()const{return 4u;}
+    UINT descriptorRingFrames()const{return 3u;}
 };
 static constexpr UINT kRayCheckBytes=16384;
 static uint32_t tagValue(UINT index){return 0xc0010000u^(index*37u);}

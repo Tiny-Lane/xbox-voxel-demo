@@ -29,18 +29,20 @@ pwsh -NoProfile -File ../boxpcxs-runner/run.ps1 -Manifest ../xbox-voxel-demo-run
 | `uma-buffer` | CPU-backed XMem geometry buffer |
 | `uma-tex-linear` / `uma-tex-tiled` | XG-sized UMA mip texture and UMA color RT |
 | `uma-linear` / `uma-tiled` | UMA buffer and linear / 64KB_S mip texture |
-| `descriptor-churn` | CPU staging descriptors copied into distinct shader-visible tables; 64 chunk draws per frame |
-| `uma-descriptor-churn` | Descriptor churn plus UMA buffer and tiled texture |
+| `descriptor-churn` | CPU staging descriptors copied into static, streaming, and 3-frame ring shader-visible tables; 64 chunk draws plus 6/24/40-slot mixed CBV+SRV+UAV cluster passes, NULL descriptors, 8-frame streaming resource retirement, ping-pong temporal history, 6-frame split-page ownership handoffs, and per-frame GPU->CPU feedback carry |
+| `uma-descriptor-churn` | Descriptor churn and cluster/ownership/lifecycle workload with UMA buffers and tiled UMA textures |
 | `async-compute` | Compute queue writes mip and indirect arguments; graphics waits on its fence |
 | `uma-async-compute` | Cross-queue workload plus UMA buffer and tiled texture |
 | `indirect-batch` / `uma-indirect-batch` | 32-128 GPU-generated indirect dispatches per frame, produced and executed in interleaved groups with exact argument and execution-marker readback |
 | `hdr-alias` / `uma-hdr-alias` | `R16G16B16A16_FLOAT` MRT rendering, tone-map resolve, and `R32_TYPELESS` mip alias writes sampled through `R32_FLOAT` |
 | `heavy-stress` / `uma-heavy-stress` | Async compute, indirect batches, HDR alias passes, 320 descriptor tables, and 4-8 parallel command-list recorders with UMA-backed dynamic data |
 
-The 2,026-block world uses software BVH traversal and reflections, directional lighting, BC1 GPU material sampling and BCPack decoding of six SDK-generated formats. Dynamic geometry material values, 1,024 vertical rays, 1,024 reflected rays, mip texels, per-dispatch descriptor tags, indirect dispatch arguments/markers, and typed alias + HDR MRT values are validated against exact CPU references.
+The 2,026-block world uses software BVH traversal and reflections, CBV-driven directional lighting (`b1`/`b2`), BC1 GPU material sampling, and BCPack decoding of six SDK-generated formats. Dynamic geometry material values, 1,024 vertical rays, 1,024 reflected rays, mip texels, per-dispatch descriptor+CBV tags, indirect dispatch arguments/markers, typed alias + HDR MRT values, mixed-table cluster hashes, split-page ownership state, and streaming lifecycle counters are validated against exact CPU references (`cluster_oracle.h`). Descriptor, indirect producer/execute, worker, and cluster markers use zero-initialized per-frame journals read back once at completion; final alias values are frame-dependent.
 
 ## Title Interface
 
 - `workload.h` & `stress_passes.h` define game-side workload selection and stress passes.
-- `performance_abi.h` defines the V1 structured result (`result.json`): selected workload, GPU checks (`ray_errors`, `reflection_errors`, `dynamic_errors`, `pattern_errors`, `descriptor_errors`, `indirect_errors`, `alias_errors`), operation counts, frame timing, and final image hash.
+- `cluster_data.h`, `cluster_resources.h`, `cluster_oracle.h`, `cluster_workload.h`, and `cluster_passes.hlsl` implement the multi-table descriptor, UMA lifecycle, ping-pong temporal, and CPU/GPU ownership passes plus post-loop exact CPU oracle replay.
+- `performance_abi.h` defines the V1 structured result (`result.json`): selected workload, 10 GPU checks (`ray_errors`, `reflection_errors`, `dynamic_errors`, `pattern_errors`, `descriptor_errors`, `indirect_errors`, `alias_errors`, `cluster_errors`, `ownership_errors`, `lifecycle_errors`), operation counts, P50/P95/P99 frame timing, isolated `feedback_readback_avg_ms`, direct-queue hardware timestamp `gpu_exec_avg_ms` (via `D3D12_QUERY_HEAP_TYPE_TIMESTAMP`), and final image hash. Frame/submit totals stop at fence completion so per-frame feedback readback capture is measured separately, while CPU oracle replay runs post-loop without weakening GPU checks. Full per-frame timing logs are emitted after the measured loop.
+- Set `XBOX_VOXEL_DEMO_D3D_DEBUG=1` on native Windows (`pc` build) to enable the D3D12 Debug Layer and fail on any API error/corruption.
 - `hook_client.h` defines the optional game-side cooperative hook ABI (no-op when `PC_COMPAT_TITLE_HOOKS_DLL` is unset; implemented externally by `xbox-voxel-demo-runner`).
