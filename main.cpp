@@ -129,6 +129,7 @@ static double ms(std::chrono::steady_clock::time_point a){return std::chrono::du
 #include "memory_probe.h"
 #include "hook_client.h"
 #include "workload.h"
+#include "performance_abi.h"
 #ifdef DEMO_XBOX
 // Native SDK entry points; exercises the same DLL and title-hook loading path
 // as a Scarlett title, without requiring external game data.
@@ -675,45 +676,20 @@ static int run(unsigned frames,unsigned workload) {
     std::printf("QUEUE_CHECK async=%u handoffs=%llu handoff_avg_ms=%.3f\n",mode.asyncCompute?1u:0u,static_cast<unsigned long long>(queueHandoffs),n?queueHandoffTotal/n:0);
     std::printf("RESULT frames=%u measured=%zu median_ms=%.3f p95_ms=%.3f record_avg_ms=%.3f submit_avg_ms=%.3f pattern_bad=%u non_sky=%u hash=%016llx\n",frames,samples.size(),medianMs,p95Ms,recordAvg,submitAvg,bad,changed,static_cast<unsigned long long>(hash));
     std::printf("PHASE update_avg_ms=%.3f compute_avg_ms=%.3f graphics_avg_ms=%.3f present_avg_ms=%.3f\n",updateAvg,computeAvg,graphicsAvg,presentAvg);
-    // Write versioned structured result for standalone boxpcxs-test validation.
-    {
-        FILE* rf=nullptr;
-        if(fopen_s(&rf,"result.json","wb")||!rf)throw std::runtime_error("open result.json");
-        {
-            std::fprintf(rf,
-                "{\n"
-                "  \"schema_version\": 1,\n"
-                "  \"scenario\": \"%s\",\n"
-                "  \"target\": \"%s\",\n"
-                "  \"present\": %s,\n"
-                "  \"status\": \"%s\",\n"
-                "  \"frames\": %u,\n"
-                "  \"measured_frames\": %zu,\n"
-                "  \"dispatches\": %u,\n"
-                "  \"presents\": %u,\n"
-                "  \"resource_mode\": {\"uma_buffer\": %s, \"uma_texture\": %s, \"uma_color_rt\": %s, \"tiled\": %s},\n"
-                "  \"checks\": {\"ray_errors\": %u, \"reflection_errors\": %u, \"dynamic_errors\": %u, \"pattern_errors\": %u, \"descriptor_errors\": %u, \"non_sky_pixels\": %u, \"total_checks\": 1024},\n"
-                "  \"workload\": {\"descriptor_churn\": %s, \"descriptor_slots\": %u, \"descriptor_copies\": %llu, \"draw_calls\": %llu, \"async_compute\": %s, \"queue_handoffs\": %llu},\n"
-                "  \"timing\": {\"median_ms\": %.3f, \"p95_ms\": %.3f, \"record_avg_ms\": %.3f, \"submit_avg_ms\": %.3f, \"present_avg_ms\": %.3f, \"update_avg_ms\": %.3f, \"compute_avg_ms\": %.3f, \"graphics_avg_ms\": %.3f},\n"
-                "  \"artifacts\": {\"final_frame\": \"frame.bmp\", \"frame_hash\": \"%016llx\"}\n"
-                "}\n",
-                mode.label,
+    writeDemoResult({
+        mode.label,
 #ifdef DEMO_XBOX
-                "xbox",
+        "xbox",
 #else
-                "pc",
+        "pc",
 #endif
-                presentMode?"true":"false", passed?"completed":"failed",
-                frames, samples.size(), workload, presentCount,
-                useUmaBlocks?"true":"false", useUmaTexture?"true":"false", useUmaColorRt?"true":"false", (useUmaTexture&&tiled)?"true":"false",
-                rayBad, reflectionBad, dynamicBad, bad, descriptorBad, changed,
-                mode.churn?"true":"false",heapSlots,static_cast<unsigned long long>(descriptorCopies),static_cast<unsigned long long>(drawCalls),mode.asyncCompute?"true":"false",static_cast<unsigned long long>(queueHandoffs),
-                medianMs, p95Ms, recordAvg, submitAvg, presentAvg, updateAvg, computeAvg, graphicsAvg,
-                static_cast<unsigned long long>(hash));
-            const bool writeFailed=std::fflush(rf)!=0 || std::ferror(rf)!=0;
-            if(std::fclose(rf)!=0 || writeFailed)throw std::runtime_error("write result.json");
-        }
-    }
+        presentMode,passed,frames,samples.size(),workload,presentCount,
+        useUmaBlocks,useUmaTexture,useUmaColorRt,useUmaTexture&&tiled,
+        rayBad,reflectionBad,dynamicBad,bad,descriptorBad,changed,
+        mode.churn,heapSlots,descriptorCopies,drawCalls,mode.asyncCompute,queueHandoffs,
+        medianMs,p95Ms,recordAvg,submitAvg,presentAvg,updateAvg,computeAvg,graphicsAvg,n?queueHandoffTotal/n:0,
+        hash
+    });
     // The mapped title CRT may not flush stdout during host teardown.
     std::fflush(stdout);
     return passed?0:1;
