@@ -466,6 +466,8 @@ static int run(unsigned frames,unsigned workload) {
     std::sort(samples.begin(),samples.end());const double n=static_cast<double>(samples.size());
     std::printf("RESULT frames=%u measured=%zu median_ms=%.3f p95_ms=%.3f record_avg_ms=%.3f submit_avg_ms=%.3f pattern_bad=%u non_sky=%u hash=%016llx\n",frames,samples.size(),samples.empty()?0:samples[samples.size()/2],samples.empty()?0:samples[static_cast<size_t>((n-1)*.95)],n?recordTotal/n:0,n?submitTotal/n:0,bad,changed,static_cast<unsigned long long>(hash));
     std::printf("PHASE update_avg_ms=%.3f compute_avg_ms=%.3f graphics_avg_ms=%.3f\n",n?updateTotal/n:0,n?computeTotal/n:0,n?graphicsTotal/n:0);
+    // The mapped title CRT may not flush stdout during host teardown.
+    std::fflush(stdout);
     return bad||rayBad||reflectionBad||dynamicBad||changed<1000?1:0;
 }
 int main(int argc,char** argv){std::printf("RUN_ID pid=%lu\n",GetCurrentProcessId());std::fflush(stdout);try{unsigned frames=60,work=4;wchar_t opt[16]{};if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_FRAMES",opt,16))frames=static_cast<unsigned>(_wtoi(opt));if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_DISPATCHES",opt,16))work=static_cast<unsigned>(_wtoi(opt));/* A hosted EXE can see the host's CRT argv. Only consume numeric demo args. */if(argc>1 && argv[1][0]>='0' && argv[1][0]<='9'){frames=static_cast<unsigned>(std::atoi(argv[1]));if(argc>2)work=static_cast<unsigned>(std::atoi(argv[2]));}if(frames<8||frames>4096||work<1||work>1000)return 2;return run(frames,work);}catch(const std::exception& e){std::fprintf(stderr,"ERROR %s\n",e.what());return 2;}}

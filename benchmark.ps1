@@ -97,6 +97,15 @@ function Invoke-Probe([string]$name,[string]$exe,[string[]]$arguments,[string]$w
         if($code -eq 0 -and $DisplayProbe -and $hookText -notmatch 'DISPLAY_RESERVE .*hr=00000000'){Write-Host 'Display hook not exercised';$code=1}
         if($code -eq 0 -and $StreamingHook -and $hookText -notmatch 'STREAM_PUBLISH'){Write-Host 'Streaming globals not published';$code=1}
     }
+    if($code -eq 0 -and $name -in @('pc','cold','warm')){
+        $validation=Get-Content -LiteralPath $out -Raw
+        if($validation -notmatch '(?m)^BVH_CHECK ray_errors=0 reflection_errors=0 dynamic_errors=0 total=1024\b' -or
+           $validation -notmatch '(?m)^PATTERN_CHECK errors=0\b' -or
+           $validation -notmatch "(?m)^RESULT frames=$Frames\b" -or
+           !(Test-Path (Join-Path $wd 'frame.bmp'))){
+            Write-Host 'Required final GPU validation evidence missing or failed';$code=1
+        }
+    }
     Set-Content -Encoding ascii (Join-Path $wd 'verdict.txt') $code
     return $code
 }

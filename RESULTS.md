@@ -90,6 +90,14 @@ BC1 实际上传并作为材质采样；其余仅验证解码，不代表全部 
 
 `20261202-120348-014`：较新 DLL 2200帧/32 dispatch，截图550/1100/1650与末帧；每端2191个计时样本，全部 correctness通过。实际 child PID 与 telemetry PID 一致；25次 Xbox cold/warm 内存样本，Windows 12次。采样峰值 private bytes PC 110563328 / cold 362983424 / warm 318160896；不是总GPU residency或已证明的冗余。此前直接采样 launcher PID 的数据不用于比较。热运行 compute 722.29ms、tblUma472.13ms、133055表扫描、0 buffer SRV、0 refresh，再次验证 DEMO-PERF-01。三个 capture checkpoint 不纳入计时；热 median 2.471ms、PC 1.231ms，包含监测配置的差异，不直接与未开启审计的早期运行混算。未重新编译主仓库，沿用同一较新 DLL hash。硬件DXR仍暂停。
 
+## 2026-12-02 12:24 后 UMA 回归验收
+
+BoxPCXS `d6f5b37` 补齐普通 shader-visible heap 镜像及 lazy SRV/UAV 同步签名。实际被测 DLL SHA256 `81c8710e986439c1500c167971b7bbcb079480dcdab106d4e2f424c5c1dd0332`（12:24 build_ninja，仍含其他工作区修改；不是干净 HEAD 或部署 bin）。Demo 增加 final stdout flush，runner 要求零错误 BVH_CHECK、PATTERN_CHECK、指定帧数 RESULT 与截图；不再仅凭零退出通过。
+
+60帧 standard/uma-buffer/uma-linear/uma-tiled 全部通过，目录依次 `20261202-122434-047`、`20261202-122438-943`、`20261202-122444-180`、`20261202-122449-530`。1000帧/32 dispatch 三种 UMA 模式冷/热均零错误，最终画面 hash 一致 `0c211e9c6c78eb76`；目录 `20261202-122532-857`、`20261202-122544-235`、`20261202-122555-877`。StreamingHook 与 UmaInitialCommon 60帧同样通过（`20261202-122607-451`、`20261202-122613-085`）。原有 PC/Xbox 像素差异不等于 UMA 错误。DEMO-UMA-01/02 在上述覆盖范围通过。
+
+Standard 2200帧/32 dispatch `20261202-122744-345`，全部阶段通过；warm telemetry: 65504 dispatch, compute328.24ms, tblUma24.80ms, tbl.scans67551, bufSrvs135102, refresh calls0。相较 `20261202-120348-014` 的472.13ms/133055，明显改善；两次截图配置略有不同，未做严格重复配对。warm median2.189ms、record avg0.263ms，PC1.231ms/0.052ms。DEMO-PERF-01 剩余成本待分析，不声称完全消除。
+
 ## 下一阶段测试建议（非已确认缺陷）
 
 保持同源、可切换工作负载：先为现有每帧录制路径增加分段 CPU 时间、首帧懒 PSO 等待与 descriptor 绑定阶段计时；再加入 chunk 多 draw、大型动态描述符池、流式资源、跨队列 compute、subresource/alias、HDR、多 RT、真实图形呈现。每种增量需先确保 Windows 与 guest 的读回及视觉输出一致，再比较开销。现有 4 descriptor / 1 indirect draw 每帧不足以复现原游戏 OOM 或光照异常。

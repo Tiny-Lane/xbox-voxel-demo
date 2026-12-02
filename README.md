@@ -18,7 +18,7 @@ pwsh -NoProfile -File benchmark.ps1 -Mode uma-linear
 pwsh -NoProfile -File benchmark.ps1 -Mode uma-tiled
 ```
 
-The default mode is `uma-tiled`, a correctness regression case (currently fails on the tested compatibility DLL). Use `standard` as the known passing baseline. The dynamic `uma-buffer` test now also reproduces stale GPU material values. Each invocation creates an isolated results directory and PSO cache. Xbox mode runs through BoxPCXS on Windows, not on physical console hardware.
+The default mode is `uma-tiled`, a correctness regression case. Older runtime builds failed UMA texture and dynamic buffer checks; the 2026-12-02 12:24 build after BoxPCXS `d6f5b37` passed both, including long workloads. Use `standard` as the baseline; see RESULTS.md for the tested DLL hash. Each invocation creates an isolated results directory and PSO cache. Xbox mode runs through BoxPCXS on Windows, not on physical console hardware.
 
 | Mode | Block geometry | Compute-written mip texture |
 |---|---|---|
