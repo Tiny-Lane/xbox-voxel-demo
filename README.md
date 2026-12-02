@@ -18,7 +18,7 @@ python materials.py build/materials
 
 # Run or benchmark under BoxPCXS via xbox-voxel-demo-runner + boxpcxs-runner
 pwsh -NoProfile -File ../xbox-voxel-demo-runner/build_all.ps1
-pwsh -NoProfile -File ../boxpcxs-runner/run.ps1 -Manifest ../xbox-voxel-demo-runner/runner-manifest.json -Translate -Mode standard
+pwsh -NoProfile -File ../boxpcxs-runner/run.ps1 -Manifest ../xbox-voxel-demo-runner/runner-manifest.json -Translate -Transcoder ../vicebox/tools/shader_cache_transcoder/target/release/pc_compat_shader_transcoder.exe -Mode standard
 ```
 
 ## Game Workloads
@@ -46,3 +46,10 @@ The 2,026-block world uses software BVH traversal and reflections, CBV-driven di
 - `performance_abi.h` defines the V1 structured result (`result.json`): selected workload, 10 GPU checks (`ray_errors`, `reflection_errors`, `dynamic_errors`, `pattern_errors`, `descriptor_errors`, `indirect_errors`, `alias_errors`, `cluster_errors`, `ownership_errors`, `lifecycle_errors`), operation counts, P50/P95/P99 frame timing, isolated `feedback_readback_avg_ms`, direct-queue hardware timestamp `gpu_exec_avg_ms` (via `D3D12_QUERY_HEAP_TYPE_TIMESTAMP`), and final image hash. Frame/submit totals stop at fence completion so per-frame feedback readback capture is measured separately, while CPU oracle replay runs post-loop without weakening GPU checks. Full per-frame timing logs are emitted after the measured loop.
 - Set `XBOX_VOXEL_DEMO_D3D_DEBUG=1` on native Windows (`pc` build) to enable the D3D12 Debug Layer and fail on any API error/corruption.
 - `hook_client.h` defines the optional game-side cooperative hook ABI (no-op when `PC_COMPAT_TITLE_HOOKS_DLL` is unset; implemented externally by `xbox-voxel-demo-runner`).
+
+## Companion Repositories
+
+- [Tiny-Lane/boxpcxs](https://github.com/Tiny-Lane/boxpcxs) -- generic C++20 Xbox Series X|S (Scarlett / GDKX) to Windows x64 runtime compatibility layer
+- [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, diagnostic collector, offline PSO precompiler, and automated test framework
+- [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for this demo
+- [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- mapped-title adapter (`BoxPcXsTitleHooksV1`), WPF launcher GUI, and isolated GPL-3.0 offline `PCSHPK01` shader transcoder
