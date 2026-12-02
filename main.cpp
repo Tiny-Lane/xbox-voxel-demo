@@ -1,0 +1,354 @@
+#include <windows.h>
+#ifdef DEMO_XBOX
+#include <d3d12_xs.h>
+#include <xmem.h>
+#include <xg_xs.h>
+#include <XGameRuntime.h>
+#else
+#include <d3d12.h>
+#endif
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <vector>
+#include <array>
+#include <algorithm>
+#include <chrono>
+#include <stdexcept>
+#include "vs.h"
+#include "ps.h"
+#include "cs.h"
+
+template<class T> struct Obj {
+    T* p=nullptr;
+    ~Obj(){ if(p) p->Release(); }
+    T* operator->() const {return p;}
+    T* get() const {return p;}
+    void** out(){return reinterpret_cast<void**>(&p);}
+    Obj()=default;
+    Obj(const Obj&)=delete;
+    Obj& operator=(const Obj&)=delete;
+};
+#undef OUT
+#define OUT(o) __uuidof(*((o).p)), (o).out()
+static void check(HRESULT hr,const char* step) {
+    if(FAILED(hr)){std::fprintf(stderr,"FAIL %s HRESULT=0x%08lX\n",step,static_cast<unsigned long>(hr));throw std::runtime_error(step);}
+}
+static constexpr UINT W=960,H=540;
+struct Block {float x,y,z,mat;};
+static std::vector<Block> world() {
+    std::vector<Block> b;
+    auto add=[&](int x,int y,int z,int m){b.push_back({float(x),float(y),float(z),float(m)});};
+    for(int z=-12;z<12;++z) for(int x=-12;x<12;++x){
+        const int h=static_cast<int>(2.0+1.5*std::sin(x*.33)+1.3*std::cos(z*.37));
+        for(int y=-1;y<=h;++y) add(x,y,z,y==h?(h<1?5:0):(y<0?2:1));
+        unsigned hash=static_cast<unsigned>(x+13)*73856093u ^ static_cast<unsigned>(z+13)*19349663u;
+        if(h>1 && hash%43==0){
+            for(int y=1;y<=3;++y) add(x,h+y,z,3);
+            for(int dz=-1;dz<=1;++dz) for(int dx=-1;dx<=1;++dx)
+                for(int dy=0;dy<2;++dy) add(x+dx,h+4+dy,z+dz,4);
+        }
+    }
+    return b;
+}
+static D3D12_RESOURCE_DESC buffer(UINT64 n,D3D12_RESOURCE_FLAGS flags=D3D12_RESOURCE_FLAG_NONE){
+    D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;d.Width=n;d.Height=1;d.DepthOrArraySize=1;d.MipLevels=1;d.SampleDesc.Count=1;d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;d.Flags=flags;return d;
+}
+static D3D12_RESOURCE_DESC texture(UINT w,UINT h,DXGI_FORMAT fmt,D3D12_RESOURCE_FLAGS flags,UINT16 mips=1){
+    D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=w;d.Height=h;d.DepthOrArraySize=1;d.MipLevels=mips;d.Format=fmt;d.SampleDesc.Count=1;d.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;d.Flags=flags;return d;
+}
+static void resource(ID3D12Device* dev,Obj<ID3D12Resource>& o,D3D12_RESOURCE_DESC desc,D3D12_HEAP_TYPE type,D3D12_RESOURCE_STATES state,const char* label){
+    D3D12_HEAP_PROPERTIES hp{};hp.Type=type;hp.CreationNodeMask=hp.VisibleNodeMask=1;
+    check(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&desc,state,nullptr,OUT(o)),label);
+}
+static void transition(ID3D12GraphicsCommandList* l,ID3D12Resource* r,D3D12_RESOURCE_STATES a,D3D12_RESOURCE_STATES b,UINT sub=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES){
+    D3D12_RESOURCE_BARRIER v{};v.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;v.Transition={r,sub,a,b};l->ResourceBarrier(1,&v);
+}
+static void saveBmp(const char* path,const uint8_t* data,UINT pitch){
+    FILE* f=nullptr;if(fopen_s(&f,path,"wb")||!f)throw std::runtime_error("open BMP");
+    // Portable BMP headers, no GDI dependency on the Xbox target.
+    std::array<uint8_t,54> header{};header[0]='B';header[1]='M';
+    auto put32=[&](size_t off,uint32_t val){std::memcpy(header.data()+off,&val,4);};
+    put32(2,54+W*H*4);put32(10,54);put32(14,40);put32(18,W);put32(22,static_cast<uint32_t>(-static_cast<int32_t>(H)));
+    header[26]=1;header[28]=32;put32(34,W*H*4);
+    fwrite(header.data(),1,header.size(),f);
+    std::vector<uint8_t> line(W*4);
+    for(UINT y=0;y<H;++y){for(UINT x=0;x<W;++x){auto* s=data+y*pitch+x*4;auto* d=line.data()+x*4;d[0]=s[2];d[1]=s[1];d[2]=s[0];d[3]=255;}fwrite(line.data(),1,line.size(),f);}
+    fclose(f);
+}
+static double ms(std::chrono::steady_clock::time_point a){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-a).count();}
+#ifdef DEMO_XBOX
+// Native SDK entry points; exercises the same DLL and title-hook loading path
+// as a Scarlett title, without requiring external game data.
+struct TestUser {
+    XUserHandle user=nullptr;
+    bool initialized=false;
+    void open(){
+        check(XGameRuntimeInitialize(),"XGameRuntimeInitialize");initialized=true;
+        XAsyncBlock async{};
+        check(XUserAddAsync(XUserAddOptions::AddDefaultUserSilently,&async),"XUserAddAsync");
+        check(XAsyncGetStatus(&async,true),"XUserAdd completion");
+        check(XUserAddResult(&async,&user),"XUserAddResult");
+        uint64_t id=0; XUserState state{}; char tag[XUserGamertagComponentClassicMaxBytes]{};
+        check(XUserGetId(user,&id),"XUserGetId");
+        check(XUserGetState(user,&state),"XUserGetState");
+        check(XUserGetGamertag(user,XUserGamertagComponent::Classic,sizeof(tag),tag,nullptr),"XUserGetGamertag");
+        if(!id || state!=XUserState::SignedIn || !tag[0])throw std::runtime_error("invalid local user");
+        // Do not log account identifiers or gamertags.
+        std::puts("XUSER_OK local signed-in user");
+    }
+    ~TestUser(){if(user)XUserCloseHandle(user);if(initialized)XGameRuntimeUninitialize();}
+};
+struct XboxMemory {
+    void* p=nullptr;
+    void allocate(SIZE_T size){
+        p=XMemVirtualAlloc(nullptr,size,MEM_RESERVE|MEM_COMMIT|MEM_64K_PAGES,
+                           XMEM_GRAPHICS|XMEM_40BIT_ADDRESS,PAGE_READWRITE);
+        if(!p)throw std::runtime_error("XMem allocation");
+        std::memset(p,0,size);
+    }
+    ~XboxMemory(){if(p)VirtualFree(p,0,MEM_RELEASE);}
+};
+static bool probeApi(const wchar_t* name) {
+    wchar_t value[48]{};
+    GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_API_PROBE",value,48);
+    return wcscmp(value,name)==0;
+}
+static bool useExplicitUmaTransition(){
+    wchar_t value[4]{};
+    return GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_UMA_COMMON",value,4)==1 && value[0]==L'1';
+}
+static void probeXboxMemory() {
+    constexpr SIZE_T size=65536;
+    void* p=XMemVirtualAlloc(nullptr,size,MEM_RESERVE|MEM_COMMIT|MEM_64K_PAGES,
+                             XMEM_GRAPHICS|XMEM_40BIT_ADDRESS,PAGE_READWRITE);
+    if(!p) throw std::runtime_error("XMemVirtualAlloc");
+    XMEM_BASIC_INFORMATION info{};
+    const bool valid=XMemVirtualQuery(GetCurrentProcess(),p,&info) &&
+        info.State==MEM_COMMIT && info.RegionSize>=size;
+    std::memset(p,0x3c,size);
+    const bool freed=VirtualFree(p,0,MEM_RELEASE)!=FALSE;
+    if(!valid || !freed) throw std::runtime_error("XMem query/free");
+    std::puts("XMEM_OK");
+    XG_RESOURCE_DESC desc{};
+    desc.Dimension=XG_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width=128;desc.Height=64;desc.DepthOrArraySize=1;desc.MipLevels=4;
+    desc.Format=XG_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;
+    desc.Layout=XG_TEXTURE_LAYOUT_SWIZZLE_MODE_64KB_S;
+    XGTextureAddressComputer* computer=nullptr;
+    check(XGCreateTextureComputer(&desc,&computer),"XG texture computer");
+    XG_RESOURCE_LAYOUT layout{};
+    const HRESULT hr=computer->GetResourceLayout(&layout);
+    computer->Release();
+    check(hr,"XG resource layout");
+    if(layout.MipLevels!=4 || !layout.SizeBytes || !layout.BaseAlignmentBytes)
+        throw std::runtime_error("XG invalid layout");
+    std::printf("XG_OK bytes=%llu alignment=%llu mips=%u\n",
+        static_cast<unsigned long long>(layout.SizeBytes),
+        static_cast<unsigned long long>(layout.BaseAlignmentBytes),layout.MipLevels);
+}
+#endif
+static int run(unsigned frames,unsigned workload) {
+#ifdef DEMO_XBOX
+    probeXboxMemory();
+    TestUser testUser;testUser.open();
+#endif
+    auto start=std::chrono::steady_clock::now();
+    Obj<ID3D12Device> dev;
+#ifdef DEMO_XBOX
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS dp{};dp.Version=D3D12_SDK_VERSION;dp.GraphicsCommandQueueRingSizeBytes=D3D12XBOX_DEFAULT_SIZE_BYTES;dp.GraphicsScratchMemorySizeBytes=D3D12XBOX_DEFAULT_SIZE_BYTES;dp.ComputeScratchMemorySizeBytes=D3D12XBOX_DEFAULT_SIZE_BYTES;dp.DisableDXR=TRUE;
+    // Request the GDKX Device11 interface, the Scarlett ABI selected by the
+    // compatibility layer. First test the documented SDK default sentinel.
+    HRESULT dh=D3D12XboxCreateDevice(nullptr,&dp,__uuidof(ID3D12Device11),dev.out());
+    std::printf("XBOX_DEFAULT_DEVICE hr=0x%08lX version=0x%08X\n",static_cast<unsigned long>(dh),dp.Version);std::fflush(stdout);
+    if(probeApi(L"default-device"))check(dh,"SDK default device sizes");
+    if(FAILED(dh)){
+        dp.GraphicsCommandQueueRingSizeBytes=4u*1024u*1024u;
+        dp.GraphicsScratchMemorySizeBytes=16u*1024u*1024u;
+        dp.ComputeScratchMemorySizeBytes=16u*1024u*1024u;
+        check(D3D12XboxCreateDevice(nullptr,&dp,__uuidof(ID3D12Device11),dev.out()),"Xbox device explicit sizes");
+    }
+#else
+    check(D3D12CreateDevice(nullptr,D3D_FEATURE_LEVEL_11_0,OUT(dev)),"PC device");
+#endif
+    Obj<ID3D12CommandQueue> q;D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;check(dev->CreateCommandQueue(&qd,OUT(q)),"queue");
+    Obj<ID3D12CommandAllocator> alloc;check(dev->CreateCommandAllocator(qd.Type,OUT(alloc)),"allocator");
+    Obj<ID3D12GraphicsCommandList> l;
+#ifdef DEMO_XBOX
+    D3D12XBOX_COMMAND_LIST_DESC ld{};ld.Type=qd.Type;
+    ld.Flags=D3D12XBOX_COMMAND_LIST_FLAG_DISABLE_AUTOMATIC_KICKOFFS|D3D12XBOX_COMMAND_LIST_FLAG_ENABLE_IB_CHAINING;
+    if(probeApi(L"standard-list"))
+        check(dev->CreateCommandList(0,qd.Type,alloc.get(),nullptr,OUT(l)),"standard Xbox command list");
+    else check(dev->CreateCommandListX(&ld,alloc.get(),nullptr,OUT(l)),"Scarlett command list");
+#else
+    check(dev->CreateCommandList(0,qd.Type,alloc.get(),nullptr,OUT(l)),"command list");
+#endif
+    check(l->Close(),"initial close");
+    Obj<ID3D12Fence> fence;check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,OUT(fence)),"fence");
+    HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!event)throw std::runtime_error("event");
+    auto blocks=world();const UINT count=static_cast<UINT>(blocks.size());
+    #ifdef DEMO_XBOX
+    XboxMemory umaBlocks,umaPattern;
+    wchar_t mode[32]{};
+    GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_MODE",mode,32);
+    const bool useUmaBlocks=wcscmp(mode,L"standard")!=0;
+    const bool useUmaTexture=wcscmp(mode,L"uma-tiled")==0 || wcscmp(mode,L"uma-linear")==0 || !mode[0];
+    const bool tiled=wcscmp(mode,L"uma-linear")!=0;
+    #endif
+    Obj<ID3D12Heap> colorHeap,depthHeap;
+    Obj<ID3D12Resource> color,depth,pat,blockBuffer,args,readback,patternReadback;
+    auto attachment=[&](Obj<ID3D12Resource>& r,Obj<ID3D12Heap>& heap,D3D12_RESOURCE_DESC desc,D3D12_RESOURCE_STATES state,const char* name){
+        const auto info=dev->GetResourceAllocationInfo(0,1,&desc);
+        if(!info.SizeInBytes || info.SizeInBytes==UINT64_MAX)throw std::runtime_error("attachment allocation info");
+        D3D12_HEAP_DESC hd2{};hd2.SizeInBytes=info.SizeInBytes;hd2.Alignment=info.Alignment;
+        hd2.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;hd2.Properties.CreationNodeMask=hd2.Properties.VisibleNodeMask=1;hd2.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+        check(dev->CreateHeap(&hd2,OUT(heap)),"attachment heap");
+        check(dev->CreatePlacedResource(heap.get(),0,&desc,state,nullptr,OUT(r)),name);
+    };
+#ifdef DEMO_XBOX
+    if(probeApi(L"committed-rt")){
+        resource(dev.get(),color,texture(W,H,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET,"color committed");
+        resource(dev.get(),depth,texture(W,H,DXGI_FORMAT_D32_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_DEPTH_WRITE,"depth committed");
+    }else
+#endif
+    {
+        attachment(color,colorHeap,texture(W,H,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),D3D12_RESOURCE_STATE_RENDER_TARGET,"color placed");
+        attachment(depth,depthHeap,texture(W,H,DXGI_FORMAT_D32_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),D3D12_RESOURCE_STATE_DEPTH_WRITE,"depth placed");
+    }
+    void* mapped=nullptr;
+#ifdef DEMO_XBOX
+    // CPU-visible title memory bound by its GPU VA, like a console UMA allocation.
+    // Keep the same logical content and shader interface as the PC version.
+    if(useUmaBlocks){
+    umaBlocks.allocate((blocks.size()*sizeof(Block)+65535)&~size_t(65535));
+    std::memcpy(umaBlocks.p,blocks.data(),blocks.size()*sizeof(Block));
+    auto bd=buffer(blocks.size()*sizeof(Block));
+    check(dev->CreatePlacedResourceX(reinterpret_cast<UINT64>(umaBlocks.p),&bd,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,OUT(blockBuffer)),"UMA blocks");
+    }else{
+        resource(dev.get(),blockBuffer,buffer(blocks.size()*sizeof(Block)),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,"blocks");
+        check(blockBuffer->Map(0,nullptr,&mapped),"blocks map");std::memcpy(mapped,blocks.data(),blocks.size()*sizeof(Block));blockBuffer->Unmap(0,nullptr);
+    }
+    if(useUmaTexture){
+    XG_RESOURCE_DESC xd{};xd.Dimension=XG_RESOURCE_DIMENSION_TEXTURE2D;xd.Width=64;xd.Height=64;xd.DepthOrArraySize=1;xd.MipLevels=2;xd.Format=XG_FORMAT_R32_UINT;xd.SampleDesc.Count=1;xd.Layout=tiled?XG_TEXTURE_LAYOUT_SWIZZLE_MODE_64KB_S:XG_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR;
+    XGTextureAddressComputer* xc=nullptr;check(XGCreateTextureComputer(&xd,&xc),"pattern XG");
+    XG_RESOURCE_LAYOUT xl{};HRESULT xh=xc->GetResourceLayout(&xl);xc->Release();check(xh,"pattern layout");
+    umaPattern.allocate(static_cast<SIZE_T>(xl.SizeBytes));
+    auto td=texture(64,64,DXGI_FORMAT_R32_UINT,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,2);
+    td.Layout=tiled?D3D12XBOX_TEXTURE_LAYOUT_SWIZZLE_MODE_64KB_S:D3D12XBOX_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR;
+    check(dev->CreatePlacedResourceX(reinterpret_cast<UINT64>(umaPattern.p),&td,useExplicitUmaTransition()?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,OUT(pat)),"UMA pattern");
+    std::printf("UMA_TEXTURE_OK tiled=%u bytes=%llu\n",tiled?1u:0u,static_cast<unsigned long long>(xl.SizeBytes));
+    }else resource(dev.get(),pat,texture(64,64,DXGI_FORMAT_R32_UINT,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,2),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,"pattern mip");
+    std::printf("RESOURCE_MODE uma_buffer=%u uma_texture=%u tiled=%u\n",useUmaBlocks?1u:0u,useUmaTexture?1u:0u,(useUmaTexture&&tiled)?1u:0u);
+#else
+    resource(dev.get(),pat,texture(64,64,DXGI_FORMAT_R32_UINT,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,2),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,"pattern mip");
+    resource(dev.get(),blockBuffer,buffer(blocks.size()*sizeof(Block)),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,"blocks");
+    check(blockBuffer->Map(0,nullptr,&mapped),"blocks map");std::memcpy(mapped,blocks.data(),blocks.size()*sizeof(Block));blockBuffer->Unmap(0,nullptr);
+#endif
+    resource(dev.get(),args,buffer(256,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,"indirect args");
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{},pfp{};UINT64 total=0,ptotal=0;auto cd=color->GetDesc();auto pd=pat->GetDesc();
+    dev->GetCopyableFootprints(&cd,0,1,0,&fp,nullptr,nullptr,&total);dev->GetCopyableFootprints(&pd,1,1,0,&pfp,nullptr,nullptr,&ptotal);
+    resource(dev.get(),readback,buffer(total),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,"color readback");
+    resource(dev.get(),patternReadback,buffer(ptotal),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,"pattern readback");
+    Obj<ID3D12DescriptorHeap> rtv,dsv,views;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.NumDescriptors=1;hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;check(dev->CreateDescriptorHeap(&hd,OUT(rtv)),"rtv heap");
+    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;check(dev->CreateDescriptorHeap(&hd,OUT(dsv)),"dsv heap");
+    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=4;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;check(dev->CreateDescriptorHeap(&hd,OUT(views)),"view heap");
+    auto rt=rtv->GetCPUDescriptorHandleForHeapStart();auto ds=dsv->GetCPUDescriptorHandleForHeapStart();
+    dev->CreateRenderTargetView(color.get(),nullptr,rt);dev->CreateDepthStencilView(depth.get(),nullptr,ds);
+    UINT inc=dev->GetDescriptorHandleIncrementSize(hd.Type);auto cpu=views->GetCPUDescriptorHandleForHeapStart();auto gpu=views->GetGPUDescriptorHandleForHeapStart();
+    auto cpuAt=[&](UINT i){return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr+SIZE_T(i)*inc};};
+    auto gpuAt=[&](UINT i){return D3D12_GPU_DESCRIPTOR_HANDLE{gpu.ptr+UINT64(i)*inc};};
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=DXGI_FORMAT_R32_UINT;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MostDetailedMip=1;srv.Texture2D.MipLevels=1;dev->CreateShaderResourceView(pat.get(),&srv,cpuAt(0));
+    srv={};srv.Format=DXGI_FORMAT_UNKNOWN;srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Buffer.NumElements=count;srv.Buffer.StructureByteStride=sizeof(Block);dev->CreateShaderResourceView(blockBuffer.get(),&srv,cpuAt(1));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=DXGI_FORMAT_R32_UINT;uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;uav.Texture2D.MipSlice=1;dev->CreateUnorderedAccessView(pat.get(),nullptr,&uav,cpuAt(2));
+    uav={};uav.Format=DXGI_FORMAT_R32_TYPELESS;uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;uav.Buffer.NumElements=64;uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;dev->CreateUnorderedAccessView(args.get(),nullptr,&uav,cpuAt(3));
+    D3D12_DESCRIPTOR_RANGE ranges[2]{};ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=2;ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[1].NumDescriptors=2;
+    D3D12_ROOT_PARAMETER roots[3]{};roots[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;roots[0].Constants.Num32BitValues=4;roots[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
+    for(UINT i=0;i<2;++i){roots[i+1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;roots[i+1].DescriptorTable={1,&ranges[i]};roots[i+1].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;}
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs{};rs.Version=D3D_ROOT_SIGNATURE_VERSION_1_0;rs.Desc_1_0={3,roots,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    Obj<ID3DBlob> blob,err;check(D3D12SerializeVersionedRootSignature(&rs,&blob.p,&err.p),"serialize root");Obj<ID3D12RootSignature> root;check(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),OUT(root)),"root");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cp{};cp.pRootSignature=root.get();cp.CS={g_cs,sizeof(g_cs)};Obj<ID3D12PipelineState> compute;
+    auto psoStart=std::chrono::steady_clock::now();check(dev->CreateComputePipelineState(&cp,OUT(compute)),"compute PSO");double computePsoMs=ms(psoStart);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gp{};gp.pRootSignature=root.get();gp.VS={g_vs,sizeof(g_vs)};gp.PS={g_ps,sizeof(g_ps)};gp.SampleMask=UINT_MAX;
+    gp.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;gp.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;gp.RasterizerState.DepthClipEnable=TRUE;
+    auto& blend=gp.BlendState.RenderTarget[0];blend.SrcBlend=D3D12_BLEND_ONE;blend.DestBlend=D3D12_BLEND_ZERO;blend.BlendOp=D3D12_BLEND_OP_ADD;blend.SrcBlendAlpha=D3D12_BLEND_ONE;blend.DestBlendAlpha=D3D12_BLEND_ZERO;blend.BlendOpAlpha=D3D12_BLEND_OP_ADD;blend.LogicOp=D3D12_LOGIC_OP_NOOP;blend.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
+    gp.DepthStencilState.DepthEnable=TRUE;gp.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;gp.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_LESS;gp.DepthStencilState.StencilReadMask=gp.DepthStencilState.StencilWriteMask=0xff;gp.DepthStencilState.FrontFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};gp.DepthStencilState.BackFace=gp.DepthStencilState.FrontFace;
+    gp.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;gp.NumRenderTargets=1;gp.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;gp.DSVFormat=DXGI_FORMAT_D32_FLOAT;gp.SampleDesc.Count=1;
+    Obj<ID3D12PipelineState> graphics;psoStart=std::chrono::steady_clock::now();
+#ifdef DEMO_XBOX
+    // Use the official Device2 stream API (rather than the desktop-only
+    // CreateGraphicsPipelineState passthrough in the compatibility layer).
+    #pragma warning(push)
+    #pragma warning(disable:4324) // D3D12 stream subobjects require pointer alignment.
+    struct Stream {
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rtag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;ID3D12RootSignature* root;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE vtag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;D3D12_SHADER_BYTECODE vs;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE ptag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;D3D12_SHADER_BYTECODE ps;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE btag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND;D3D12_BLEND_DESC blend;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE stag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK;UINT mask;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rstag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER;D3D12_RASTERIZER_DESC raster;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE dtag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;D3D12_DEPTH_STENCIL_DESC depth;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE ttag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY;D3D12_PRIMITIVE_TOPOLOGY_TYPE topology;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE ftag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;D3D12_RT_FORMAT_ARRAY formats;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE dftag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT;DXGI_FORMAT dsv;
+        alignas(void*) D3D12_PIPELINE_STATE_SUBOBJECT_TYPE sdtag=D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;DXGI_SAMPLE_DESC sample;
+    } stream{};
+    #pragma warning(pop)
+    stream.root=gp.pRootSignature;stream.vs=gp.VS;stream.ps=gp.PS;stream.blend=gp.BlendState;stream.mask=gp.SampleMask;
+    stream.raster=gp.RasterizerState;stream.depth=gp.DepthStencilState;stream.topology=gp.PrimitiveTopologyType;
+    stream.formats.NumRenderTargets=1;stream.formats.RTFormats[0]=gp.RTVFormats[0];stream.dsv=gp.DSVFormat;stream.sample=gp.SampleDesc;
+    D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{sizeof(stream),&stream};
+    check(static_cast<ID3D12Device2*>(dev.get())->CreatePipelineState(&streamDesc,OUT(graphics)),"graphics stream PSO");
+#else
+    check(dev->CreateGraphicsPipelineState(&gp,OUT(graphics)),"graphics PSO");
+#endif
+    double graphicsPsoMs=ms(psoStart);
+    D3D12_INDIRECT_ARGUMENT_DESC ia{};ia.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;D3D12_COMMAND_SIGNATURE_DESC sig{};sig.ByteStride=16;sig.NumArgumentDescs=1;sig.pArgumentDescs=&ia;
+    Obj<ID3D12CommandSignature> signature;check(dev->CreateCommandSignature(&sig,nullptr,OUT(signature)),"indirect signature");
+    std::printf("READY blocks=%u resolution=%ux%u setup_ms=%.3f cs_pso_ms=%.3f gfx_pso_ms=%.3f\n",count,W,H,ms(start),computePsoMs,graphicsPsoMs);std::fflush(stdout);
+    std::vector<double> samples;double recordTotal=0,submitTotal=0;
+    for(UINT i=0;i<frames;++i){
+        auto frameStart=std::chrono::steady_clock::now();
+        check(alloc->Reset(),"allocator reset");check(l->Reset(alloc.get(),nullptr),"list reset");
+        ID3D12DescriptorHeap* heaps[]={views.get()};l->SetDescriptorHeaps(1,heaps);
+        struct Params{float angle;UINT tick,objects,mode;} params{0.68f+float(i)*.004f,i,count,workload};
+#ifdef DEMO_XBOX
+        if(i==0 && useUmaTexture && useExplicitUmaTransition())transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,1);
+#endif
+        l->SetComputeRootSignature(root.get());l->SetPipelineState(compute.get());l->SetComputeRoot32BitConstants(0,4,&params,0);l->SetComputeRootDescriptorTable(2,gpuAt(2));
+        for(UINT j=0;j<workload;++j){l->Dispatch(4,4,1);D3D12_RESOURCE_BARRIER ub{};ub.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;l->ResourceBarrier(1,&ub);}
+        transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,1);
+        transition(l.get(),args.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        const float sky[]={.47f,.67f,.84f,1};l->ClearRenderTargetView(rt,sky,0,nullptr);l->ClearDepthStencilView(ds,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
+        D3D12_VIEWPORT vp{0,0,float(W),float(H),0,1};D3D12_RECT rect{0,0,LONG(W),LONG(H)};
+        l->RSSetViewports(1,&vp);l->RSSetScissorRects(1,&rect);l->OMSetRenderTargets(1,&rt,FALSE,&ds);
+        l->SetGraphicsRootSignature(root.get());l->SetPipelineState(graphics.get());l->SetGraphicsRoot32BitConstants(0,4,&params,0);l->SetGraphicsRootDescriptorTable(1,gpuAt(0));l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        l->ExecuteIndirect(signature.get(),1,args.get(),0,nullptr,0);
+        transition(l.get(),args.get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if(i+1==frames){
+            transition(l.get(),color.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE,1);
+            auto copy=[&](ID3D12Resource* src,UINT sub,ID3D12Resource* dst,D3D12_PLACED_SUBRESOURCE_FOOTPRINT foot){D3D12_TEXTURE_COPY_LOCATION a{},b{};a.pResource=src;a.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;a.SubresourceIndex=sub;b.pResource=dst;b.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;b.PlacedFootprint=foot;l->CopyTextureRegion(&b,0,0,0,&a,nullptr);};
+            copy(color.get(),0,readback.get(),fp);copy(pat.get(),1,patternReadback.get(),pfp);
+        }else transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,1);
+        check(l->Close(),"close");double record=ms(frameStart);auto submitStart=std::chrono::steady_clock::now();
+        ID3D12CommandList* lists[]={l.get()};q->ExecuteCommandLists(1,lists);check(q->Signal(fence.get(),i+1),"signal");check(fence->SetEventOnCompletion(i+1,event),"set event");
+        if(WaitForSingleObject(event,30000)!=WAIT_OBJECT_0)throw std::runtime_error("GPU timeout");
+        double submit=ms(submitStart),elapsed=ms(frameStart);
+        if(i>=5 && i+1<frames){samples.push_back(elapsed);recordTotal+=record;submitTotal+=submit;}
+        std::printf("FRAME %u record_ms=%.3f submit_wait_ms=%.3f total_ms=%.3f\n",i,record,submit,elapsed);
+    }
+    CloseHandle(event);
+    check(patternReadback->Map(0,nullptr,&mapped),"pattern map");UINT bad=0,zeros=0;
+    for(UINT y=0;y<32;++y) for(UINT x=0;x<32;++x){UINT val=0;std::memcpy(&val,static_cast<uint8_t*>(mapped)+pfp.Offset+y*pfp.Footprint.RowPitch+x*4,4);if(val!=((x+17*y+13*(frames-1))&255))++bad;if(val==0)++zeros;}
+    std::printf("PATTERN_CHECK errors=%u zeros=%u\n",bad,zeros);
+    patternReadback->Unmap(0,nullptr);check(readback->Map(0,nullptr,&mapped),"color map");const auto* pixels=static_cast<uint8_t*>(mapped)+fp.Offset;uint64_t hash=14695981039346656037ull;UINT changed=0;
+    for(UINT y=0;y<H;++y)for(UINT x=0;x<W;++x){const auto* p=pixels+y*fp.Footprint.RowPitch+x*4;for(UINT c=0;c<4;++c){hash^=p[c];hash*=1099511628211ull;}if(p[0]!=120||p[1]!=171||p[2]!=214)++changed;}
+    saveBmp("frame.bmp",pixels,fp.Footprint.RowPitch);readback->Unmap(0,nullptr);
+    std::sort(samples.begin(),samples.end());const double n=static_cast<double>(samples.size());
+    std::printf("RESULT frames=%u measured=%zu median_ms=%.3f p95_ms=%.3f record_avg_ms=%.3f submit_avg_ms=%.3f pattern_bad=%u non_sky=%u hash=%016llx\n",frames,samples.size(),samples.empty()?0:samples[samples.size()/2],samples.empty()?0:samples[static_cast<size_t>((n-1)*.95)],n?recordTotal/n:0,n?submitTotal/n:0,bad,changed,static_cast<unsigned long long>(hash));
+    return bad||changed<1000?1:0;
+}
+int main(int argc,char** argv){try{unsigned frames=60,work=4;/* A hosted EXE can see the host's CRT argv. Only consume numeric demo args. */if(argc>1 && argv[1][0]>='0' && argv[1][0]<='9'){frames=static_cast<unsigned>(std::atoi(argv[1]));if(argc>2)work=static_cast<unsigned>(std::atoi(argv[2]));}if(frames<8||frames>1000||work<1||work>1000)return 2;return run(frames,work);}catch(const std::exception& e){std::fprintf(stderr,"ERROR %s\n",e.what());return 2;}}

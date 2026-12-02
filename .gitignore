@@ -1,0 +1,14 @@
+build/
+results/
+.vs/
+*.user
+Gaming.Xbox.Scarlett.x64/
+__pycache__/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.cso
+*.pcshp
+*.psolib
+*.bmp

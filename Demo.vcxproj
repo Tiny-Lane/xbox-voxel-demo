@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<ItemGroup Label="ProjectConfigurations">
+<ProjectConfiguration Include="Release|Gaming.Xbox.Scarlett.x64"><Configuration>Release</Configuration><Platform>Gaming.Xbox.Scarlett.x64</Platform></ProjectConfiguration>
+<ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+</ItemGroup>
+<PropertyGroup Label="Globals"><ProjectGuid>{E79CBBA0-C43E-4D04-9FAB-AD9B99FE3290}</ProjectGuid><Keyword>Win32Proj</Keyword><RootNamespace>XboxVoxelDemo</RootNamespace><DurangoXdkInstallPath Condition="'$(DurangoXdkInstallPath)'==''">$(MSBuildProgramFiles32)\Microsoft GDK\</DurangoXdkInstallPath><XdkEdition>261000</XdkEdition><WindowsTargetPlatformVersion>10.0.28000.0</WindowsTargetPlatformVersion><PreferredToolArchitecture>x64</PreferredToolArchitecture></PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+<PropertyGroup Label="Configuration"><ConfigurationType>Application</ConfigurationType><UseDebugLibraries>false</UseDebugLibraries><PlatformToolset>v145</PlatformToolset><CharacterSet>Unicode</CharacterSet></PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+<PropertyGroup><DemoFlavor Condition="'$(DemoFlavor)'==''">pc</DemoFlavor><OutDir>$(MSBuildProjectDirectory)\build\$(DemoFlavor)\</OutDir><IntDir>$(MSBuildProjectDirectory)\build\obj\$(DemoFlavor)\</IntDir><TargetName>xbox-voxel-demo</TargetName></PropertyGroup>
+<PropertyGroup Condition="'$(Platform)'=='Gaming.Xbox.Scarlett.x64'"><IncludePath>$(Console_SdkIncludeRoot)</IncludePath><LibraryPath>$(Console_SdkLibPath)</LibraryPath></PropertyGroup>
+<ItemDefinitionGroup><ClCompile><LanguageStandard>stdcpp20</LanguageStandard><Optimization>MaxSpeed</Optimization><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><PreprocessorDefinitions>NOMINMAX;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\build\shaders\$(DemoFlavor);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+<Link><SubSystem>Console</SubSystem></Link></ItemDefinitionGroup>
+<ItemDefinitionGroup Condition="'$(Platform)'=='Gaming.Xbox.Scarlett.x64'"><ClCompile><PreprocessorDefinitions>DEMO_XBOX;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><AdditionalDependencies>d3d12_xs.lib;xmem.lib;xg_xs.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
+<ItemDefinitionGroup Condition="'$(Platform)'=='x64'"><Link><AdditionalDependencies>d3d12.lib;dxgi.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
+<ItemGroup><ClCompile Include="main.cpp" /><None Include="scene.hlsl" /></ItemGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
