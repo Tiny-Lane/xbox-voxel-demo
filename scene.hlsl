@@ -4,12 +4,48 @@ Texture2D<uint> pattern : register(t0);
 StructuredBuffer<float4> blocks : register(t1);
 RWTexture2D<uint> outputPattern : register(u0);
 RWByteAddressBuffer arguments : register(u1);
-#define DEMO_RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),RootConstants(num32BitConstants=4,b0),DescriptorTable(SRV(t0,numDescriptors=2)),DescriptorTable(UAV(u0,numDescriptors=2))"
+struct Node {float3 lo;uint escape;float3 hi;uint block;};
+StructuredBuffer<Node> nodes : register(t2);
+Texture2D<float4> material : register(t3);
+RWByteAddressBuffer rayCheck : register(u2);
+#define DEMO_RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT),RootConstants(num32BitConstants=4,b0),DescriptorTable(SRV(t0,numDescriptors=4)),DescriptorTable(UAV(u0,numDescriptors=3))"
+
+// Stackless traversal of actual scene bounds. The escape index skips a subtree.
+// No vendor instruction or hardware DXR is implied by this software path.
+uint traceVoxel(float3 origin,float3 direction) {
+    float3 d=direction;
+    d.x=abs(d.x)<1e-7?1e-7:d.x;
+    d.y=abs(d.y)<1e-7?1e-7:d.y;
+    d.z=abs(d.z)<1e-7?1e-7:d.z;
+    float3 inv=1.0/d;
+    float closest=1000.0;
+    uint hit=0, index=0;
+    [loop] while(index<(mode&0x7fffffffu)) {
+        Node n=nodes[index];
+        float3 a=(n.lo-origin)*inv,b=(n.hi-origin)*inv;
+        float3 enter=min(a,b),leave=max(a,b);
+        float nearT=max(max(enter.x,enter.y),enter.z);
+        float farT=min(min(leave.x,leave.y),leave.z);
+        if(farT<max(nearT,0.001)||nearT>closest){index=n.escape;continue;}
+        if(n.block!=0xffffffff) {
+            if(nearT>0.001 && (nearT<closest || (nearT==closest && n.block+1<hit))){
+                closest=nearT;hit=n.block+1;
+            }
+        }
+        ++index;
+    }
+    return hit;
+}
 [RootSignature(DEMO_RS)]
 [numthreads(8,8,1)]
 void CS(uint3 p:SV_DispatchThreadID) {
-    if (p.x<32 && p.y<32)
+    if (p.x<32 && p.y<32) {
         outputPattern[p.xy]=(p.x+17*p.y+13*tick)&255;
+        uint i=p.x+p.y*32;
+        uint hit=traceVoxel(float3(float(p.x)-15.85,30,float(p.y)-15.85),float3(0,-1,0));
+        uint reflected=traceVoxel(float3(float(p.x)-15.85,.625,float(p.y)-15.85),reflect(float3(.25,-.6,.45),float3(0,1,0)));
+        rayCheck.Store4(i*16,uint4(hit,asuint(blocks[i%objects].w),reflected,0));
+    }
     if (all(p==0)) {
         arguments.Store4(0,uint4(36,objects,0,0));
     }
@@ -46,7 +82,15 @@ float4 PS(VOut i):SV_Target {
     float p=float(pattern.Load(int3(uv,0)))/255.0;
     float tex=lerp(.74,1.0,p);
     float ao=lerp(.78,1.0,saturate((i.world.y+1)/7));
-    float3 c=colors[min(i.mat,5)]*tex*ao*(.32+.68*ndl);
+    float3 albedo=material.Load(int3(uint2(abs(i.world.xz)*8.0)&255,0)).rgb;
+    float3 c=colors[min(i.mat,5)]*tex*ao*(.32+.68*ndl)*lerp(.55,1.0,albedo);
+    if((mode&0x80000000u)!=0 && i.mat==5 && n.y>.5){
+        float3 incident=normalize(i.world-float3(24*cos(angle),20,24*sin(angle)));
+        uint hit=traceVoxel(i.world+n*.025,reflect(incident,n));
+        float3 reflected=float3(.47,.67,.84);
+        if(hit!=0)reflected=colors[min((uint)blocks[hit-1].w,5)];
+        c=lerp(c,reflected,.55);
+    }
     float fog=saturate((length(i.world-float3(24*cos(angle),20,24*sin(angle)))-18)/35);
     return float4(lerp(c,float3(.47,.67,.84),fog),1);
 }

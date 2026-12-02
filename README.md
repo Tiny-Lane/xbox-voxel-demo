@@ -18,7 +18,7 @@ pwsh -NoProfile -File benchmark.ps1 -Mode uma-linear
 pwsh -NoProfile -File benchmark.ps1 -Mode uma-tiled
 ```
 
-The default mode is `uma-tiled`, a correctness regression case (currently fails on the tested compatibility DLL). Use `standard` as the known passing baseline. Each invocation creates an isolated results directory and PSO cache. Xbox mode runs through BoxPCXS on Windows, not on physical console hardware.
+The default mode is `uma-tiled`, a correctness regression case (currently fails on the tested compatibility DLL). Use `standard` as the known passing baseline. The dynamic `uma-buffer` test now also reproduces stale GPU material values. Each invocation creates an isolated results directory and PSO cache. Xbox mode runs through BoxPCXS on Windows, not on physical console hardware.
 
 | Mode | Block geometry | Compute-written mip texture |
 |---|---|---|
@@ -29,7 +29,17 @@ The default mode is `uma-tiled`, a correctness regression case (currently fails 
 
 The Xbox executable initializes XGameRuntime, silently adds a default local XUser, checks sign-in state, ID and gamertag, and closes the user. Under the compatibility runtime this is its virtual test profile; no credentials, online sign-in UI, account ID or gamertag are logged. On a real console the API uses the platform's default user. XMem alloc/query/free, XG layout and actual CPU-backed UMA buffer/texture operations are exercised. The independent native diagnostic hook DLL implements the public `BoxPcXsGetTitleHooksV1` ABI; its real XMem initialization callback writes a per-run marker. No title-specific addresses or executable patches are used.
 
-The fixed scene renders 2,026 blocks with direction lighting, simple AO and fog, a 32×32 compute-generated texture at mip 1, and GPU-generated indirect arguments. Readback validates every computed texel and exports a final 960×540 BMP. PCSH translation uses the Xbox compiler's original VS/PS/CS blobs and DXIL validation; observed graphics replay records plus compute shader SHA-256 form prewarm manifests. Host cold and warm runs are compared with native Windows. Cold means a new application cache directory, not a cleared driver cache.
+The fixed scene renders 2,026 blocks with direction lighting, simple AO and fog, BC1 compressed albedo, stackless software BVH reflections (4,051 nodes), a 32×32 compute-generated texture at mip 1, and GPU-generated indirect arguments. Each run checks 1,024 vertical rays and 1,024 reflected rays against an independent CPU brute-force reference; it also checks 1,024 material values after per-frame CPU updates. Six real SDK BCPack streams (BC1/3/4/5/6H/7) are generated locally, decoded by Xbox DirectStorage with the cache and neutral substitution disabled, and compared byte-for-byte with SDK decoder output. BC1 is uploaded to a native GPU texture and sampled by the pixel shader. Other formats are decoder tests only. Memory probes compare allocation sizes around 4 KiB, 64 KiB and 2 MiB boundaries, XMem accounting and physical-page alias writes. Readback validates every computed texel and exports a final 960×540 BMP. PCSH translation uses the Xbox compiler's original VS/PS/CS blobs and DXIL validation; observed graphics replay records plus compute shader SHA-256 form prewarm manifests. Host cold and warm runs are compared with native Windows. Cold means a new application cache directory, not a cleared driver cache.
+
+## Extended workload
+
+```powershell
+pwsh -File benchmark.ps1 -Mode standard -Frames 2200 -Dispatches 32 -D3D12Dll ../boxpcxs/d3d12_xs/build_ninja/d3d12_xs.dll
+pwsh -File benchmark.ps1 -Mode uma-buffer -Frames 1000 -Dispatches 32
+pwsh -File benchmark.ps1 -Mode standard -NoReflection
+```
+
+`-D3D12Dll` copies a specified built DLL into the isolated run directory without changing the deployed runtime. `-NoReflection` disables rendered reflections but leaves the independent ray validation intact. Longer offscreen runs allow the compatibility layer's periodic telemetry flush (every 1,024 closes) to occur. `dxr.hlsl` is only a compiler reproducer: GDKX 261000 fails on `AllocateRayQuery` even with `-noprecompile`; hardware DXR integration is deferred and is not built by default. Software BVH does not claim to implement Xbox's proprietary hardware BVH.
 
 ## Regression probes
 

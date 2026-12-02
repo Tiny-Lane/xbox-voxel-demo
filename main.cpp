@@ -20,6 +20,7 @@
 #include "vs.h"
 #include "ps.h"
 #include "cs.h"
+#include "bvh.h"
 
 template<class T> struct Obj {
     T* p=nullptr;
@@ -79,6 +80,8 @@ static void saveBmp(const char* path,const uint8_t* data,UINT pitch){
     fclose(f);
 }
 static double ms(std::chrono::steady_clock::time_point a){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-a).count();}
+#include "materials.h"
+#include "memory_probe.h"
 #ifdef DEMO_XBOX
 // Native SDK entry points; exercises the same DLL and title-hook loading path
 // as a Scarlett title, without requiring external game data.
@@ -173,6 +176,7 @@ static int run(unsigned frames,unsigned workload) {
 #else
     check(D3D12CreateDevice(nullptr,D3D_FEATURE_LEVEL_11_0,OUT(dev)),"PC device");
 #endif
+    probeMemoryAllocation(dev.get());
     Obj<ID3D12CommandQueue> q;D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;check(dev->CreateCommandQueue(&qd,OUT(q)),"queue");
     Obj<ID3D12CommandAllocator> alloc;check(dev->CreateCommandAllocator(qd.Type,OUT(alloc)),"allocator");
     Obj<ID3D12GraphicsCommandList> l;
@@ -189,6 +193,10 @@ static int run(unsigned frames,unsigned workload) {
     Obj<ID3D12Fence> fence;check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,OUT(fence)),"fence");
     HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!event)throw std::runtime_error("event");
     auto blocks=world();const UINT count=static_cast<UINT>(blocks.size());
+    const auto nodes=buildBvh(blocks);
+    auto materialBytes=loadMaterials();
+    if(materialBytes.size()!=32768)throw std::runtime_error("BC1 material size");
+    std::printf("BVH nodes=%zu bytes=%zu material_bytes=%zu\n",nodes.size(),nodes.size()*sizeof(BvhNode),materialBytes.size());
     #ifdef DEMO_XBOX
     XboxMemory umaBlocks,umaPattern;
     wchar_t mode[32]{};
@@ -199,6 +207,19 @@ static int run(unsigned frames,unsigned workload) {
     #endif
     Obj<ID3D12Heap> colorHeap,depthHeap;
     Obj<ID3D12Resource> color,depth,pat,blockBuffer,args,readback,patternReadback;
+    Obj<ID3D12Resource> nodeBuffer,rayBuffer,rayReadback,material,materialUpload;
+    resource(dev.get(),nodeBuffer,buffer(nodes.size()*sizeof(BvhNode)),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,"BVH");
+    void* nodeMap=nullptr;check(nodeBuffer->Map(0,nullptr,&nodeMap),"BVH map");std::memcpy(nodeMap,nodes.data(),nodes.size()*sizeof(BvhNode));nodeBuffer->Unmap(0,nullptr);
+    resource(dev.get(),rayBuffer,buffer(16384,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,"ray check");
+    resource(dev.get(),rayReadback,buffer(16384),D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,"ray readback");
+    const auto matDesc=texture(256,256,DXGI_FORMAT_BC1_UNORM,D3D12_RESOURCE_FLAG_NONE);
+    resource(dev.get(),material,matDesc,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST,"BC1 material");
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT matFp{};UINT64 matSize=0;
+    dev->GetCopyableFootprints(&matDesc,0,1,0,&matFp,nullptr,nullptr,&matSize);
+    resource(dev.get(),materialUpload,buffer(matSize),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,"BC1 upload");
+    void* matMap=nullptr;check(materialUpload->Map(0,nullptr,&matMap),"BC1 map");
+    for(UINT y=0;y<64;++y)std::memcpy(static_cast<uint8_t*>(matMap)+matFp.Offset+y*matFp.Footprint.RowPitch,materialBytes.data()+y*512,512);
+    materialUpload->Unmap(0,nullptr);
     auto attachment=[&](Obj<ID3D12Resource>& r,Obj<ID3D12Heap>& heap,D3D12_RESOURCE_DESC desc,D3D12_RESOURCE_STATES state,const char* name){
         const auto info=dev->GetResourceAllocationInfo(0,1,&desc);
         if(!info.SizeInBytes || info.SizeInBytes==UINT64_MAX)throw std::runtime_error("attachment allocation info");
@@ -254,7 +275,7 @@ static int run(unsigned frames,unsigned workload) {
     Obj<ID3D12DescriptorHeap> rtv,dsv,views;
     D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.NumDescriptors=1;hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;check(dev->CreateDescriptorHeap(&hd,OUT(rtv)),"rtv heap");
     hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;check(dev->CreateDescriptorHeap(&hd,OUT(dsv)),"dsv heap");
-    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=4;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;check(dev->CreateDescriptorHeap(&hd,OUT(views)),"view heap");
+    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=11;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;check(dev->CreateDescriptorHeap(&hd,OUT(views)),"view heap");
     auto rt=rtv->GetCPUDescriptorHandleForHeapStart();auto ds=dsv->GetCPUDescriptorHandleForHeapStart();
     dev->CreateRenderTargetView(color.get(),nullptr,rt);dev->CreateDepthStencilView(depth.get(),nullptr,ds);
     UINT inc=dev->GetDescriptorHandleIncrementSize(hd.Type);auto cpu=views->GetCPUDescriptorHandleForHeapStart();auto gpu=views->GetGPUDescriptorHandleForHeapStart();
@@ -262,9 +283,15 @@ static int run(unsigned frames,unsigned workload) {
     auto gpuAt=[&](UINT i){return D3D12_GPU_DESCRIPTOR_HANDLE{gpu.ptr+UINT64(i)*inc};};
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=DXGI_FORMAT_R32_UINT;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MostDetailedMip=1;srv.Texture2D.MipLevels=1;dev->CreateShaderResourceView(pat.get(),&srv,cpuAt(0));
     srv={};srv.Format=DXGI_FORMAT_UNKNOWN;srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Buffer.NumElements=count;srv.Buffer.StructureByteStride=sizeof(Block);dev->CreateShaderResourceView(blockBuffer.get(),&srv,cpuAt(1));
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=DXGI_FORMAT_R32_UINT;uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;uav.Texture2D.MipSlice=1;dev->CreateUnorderedAccessView(pat.get(),nullptr,&uav,cpuAt(2));
-    uav={};uav.Format=DXGI_FORMAT_R32_TYPELESS;uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;uav.Buffer.NumElements=64;uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;dev->CreateUnorderedAccessView(args.get(),nullptr,&uav,cpuAt(3));
-    D3D12_DESCRIPTOR_RANGE ranges[2]{};ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=2;ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[1].NumDescriptors=2;
+    srv={};srv.Format=DXGI_FORMAT_UNKNOWN;srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Buffer.NumElements=static_cast<UINT>(nodes.size());srv.Buffer.StructureByteStride=sizeof(BvhNode);dev->CreateShaderResourceView(nodeBuffer.get(),&srv,cpuAt(2));
+    srv={};srv.Format=DXGI_FORMAT_BC1_UNORM;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=1;dev->CreateShaderResourceView(material.get(),&srv,cpuAt(3));
+    // Compute uses the same SRVs except t0, which is simultaneously a UAV.
+    srv.Format=DXGI_FORMAT_R32_UINT;dev->CreateShaderResourceView(nullptr,&srv,cpuAt(7));
+    dev->CopyDescriptorsSimple(3,cpuAt(8),cpuAt(1),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=DXGI_FORMAT_R32_UINT;uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;uav.Texture2D.MipSlice=1;dev->CreateUnorderedAccessView(pat.get(),nullptr,&uav,cpuAt(4));
+    uav={};uav.Format=DXGI_FORMAT_R32_TYPELESS;uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;uav.Buffer.NumElements=64;uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;dev->CreateUnorderedAccessView(args.get(),nullptr,&uav,cpuAt(5));
+    uav.Buffer.NumElements=4096;dev->CreateUnorderedAccessView(rayBuffer.get(),nullptr,&uav,cpuAt(6));
+    D3D12_DESCRIPTOR_RANGE ranges[2]{};ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=4;ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[1].NumDescriptors=3;
     D3D12_ROOT_PARAMETER roots[3]{};roots[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;roots[0].Constants.Num32BitValues=4;roots[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
     for(UINT i=0;i<2;++i){roots[i+1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;roots[i+1].DescriptorTable={1,&ranges[i]};roots[i+1].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;}
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs{};rs.Version=D3D_ROOT_SIGNATURE_VERSION_1_0;rs.Desc_1_0={3,roots,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
@@ -308,39 +335,86 @@ static int run(unsigned frames,unsigned workload) {
     D3D12_INDIRECT_ARGUMENT_DESC ia{};ia.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;D3D12_COMMAND_SIGNATURE_DESC sig{};sig.ByteStride=16;sig.NumArgumentDescs=1;sig.pArgumentDescs=&ia;
     Obj<ID3D12CommandSignature> signature;check(dev->CreateCommandSignature(&sig,nullptr,OUT(signature)),"indirect signature");
     std::printf("READY blocks=%u resolution=%ux%u setup_ms=%.3f cs_pso_ms=%.3f gfx_pso_ms=%.3f\n",count,W,H,ms(start),computePsoMs,graphicsPsoMs);std::fflush(stdout);
-    std::vector<double> samples;double recordTotal=0,submitTotal=0;
+    std::vector<double> samples;double recordTotal=0,submitTotal=0,updateTotal=0,computeTotal=0,graphicsTotal=0;
+    auto updateBlocks=[&](UINT tick){
+        for(UINT k=0;k<64;++k)blocks[k].mat=float((k+tick)%6);
+        #ifdef DEMO_XBOX
+        if(useUmaBlocks){std::memcpy(umaBlocks.p,blocks.data(),64*sizeof(Block));return;}
+        #endif
+        void* p=nullptr;check(blockBuffer->Map(0,nullptr,&p),"dynamic blocks map");std::memcpy(p,blocks.data(),64*sizeof(Block));blockBuffer->Unmap(0,nullptr);
+    };
+    wchar_t reflectFlag[4]{};const bool reflections=!(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_REFLECTIONS",reflectFlag,4)==1 && reflectFlag[0]==L'0');
     for(UINT i=0;i<frames;++i){
         auto frameStart=std::chrono::steady_clock::now();
+        updateBlocks(i);const double updateTime=ms(frameStart);
         check(alloc->Reset(),"allocator reset");check(l->Reset(alloc.get(),nullptr),"list reset");
         ID3D12DescriptorHeap* heaps[]={views.get()};l->SetDescriptorHeaps(1,heaps);
-        struct Params{float angle;UINT tick,objects,mode;} params{0.68f+float(i)*.004f,i,count,workload};
+        if(i==0){
+            D3D12_TEXTURE_COPY_LOCATION src{},dst{};src.pResource=materialUpload.get();src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;src.PlacedFootprint=matFp;dst.pResource=material.get();dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            l->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+            transition(l.get(),material.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
+        struct Params{float angle;UINT tick,objects,mode;} params{0.68f+float(i)*.004f,i,count,static_cast<UINT>(nodes.size())|(reflections?0x80000000u:0u)};
+        const auto computeStart=std::chrono::steady_clock::now();
 #ifdef DEMO_XBOX
         if(i==0 && useUmaTexture && useExplicitUmaTransition())transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,1);
 #endif
-        l->SetComputeRootSignature(root.get());l->SetPipelineState(compute.get());l->SetComputeRoot32BitConstants(0,4,&params,0);l->SetComputeRootDescriptorTable(2,gpuAt(2));
+        l->SetComputeRootSignature(root.get());l->SetPipelineState(compute.get());l->SetComputeRoot32BitConstants(0,4,&params,0);l->SetComputeRootDescriptorTable(1,gpuAt(7));l->SetComputeRootDescriptorTable(2,gpuAt(4));
         for(UINT j=0;j<workload;++j){l->Dispatch(4,4,1);D3D12_RESOURCE_BARRIER ub{};ub.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;l->ResourceBarrier(1,&ub);}
         transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,1);
         transition(l.get(),args.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        const double computeTime=ms(computeStart);const auto graphicsStart=std::chrono::steady_clock::now();
         const float sky[]={.47f,.67f,.84f,1};l->ClearRenderTargetView(rt,sky,0,nullptr);l->ClearDepthStencilView(ds,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
         D3D12_VIEWPORT vp{0,0,float(W),float(H),0,1};D3D12_RECT rect{0,0,LONG(W),LONG(H)};
         l->RSSetViewports(1,&vp);l->RSSetScissorRects(1,&rect);l->OMSetRenderTargets(1,&rt,FALSE,&ds);
         l->SetGraphicsRootSignature(root.get());l->SetPipelineState(graphics.get());l->SetGraphicsRoot32BitConstants(0,4,&params,0);l->SetGraphicsRootDescriptorTable(1,gpuAt(0));l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         l->ExecuteIndirect(signature.get(),1,args.get(),0,nullptr,0);
+        const double graphicsTime=ms(graphicsStart);
         transition(l.get(),args.get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if(i+1==frames){
             transition(l.get(),color.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
             transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE,1);
             auto copy=[&](ID3D12Resource* src,UINT sub,ID3D12Resource* dst,D3D12_PLACED_SUBRESOURCE_FOOTPRINT foot){D3D12_TEXTURE_COPY_LOCATION a{},b{};a.pResource=src;a.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;a.SubresourceIndex=sub;b.pResource=dst;b.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;b.PlacedFootprint=foot;l->CopyTextureRegion(&b,0,0,0,&a,nullptr);};
             copy(color.get(),0,readback.get(),fp);copy(pat.get(),1,patternReadback.get(),pfp);
+            transition(l.get(),rayBuffer.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            l->CopyBufferRegion(rayReadback.get(),0,rayBuffer.get(),0,16384);
         }else transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,1);
         check(l->Close(),"close");double record=ms(frameStart);auto submitStart=std::chrono::steady_clock::now();
         ID3D12CommandList* lists[]={l.get()};q->ExecuteCommandLists(1,lists);check(q->Signal(fence.get(),i+1),"signal");check(fence->SetEventOnCompletion(i+1,event),"set event");
         if(WaitForSingleObject(event,30000)!=WAIT_OBJECT_0)throw std::runtime_error("GPU timeout");
         double submit=ms(submitStart),elapsed=ms(frameStart);
-        if(i>=5 && i+1<frames){samples.push_back(elapsed);recordTotal+=record;submitTotal+=submit;}
+        if(i>=5 && i+1<frames){samples.push_back(elapsed);recordTotal+=record;submitTotal+=submit;updateTotal+=updateTime;computeTotal+=computeTime;graphicsTotal+=graphicsTime;}
         std::printf("FRAME %u record_ms=%.3f submit_wait_ms=%.3f total_ms=%.3f\n",i,record,submit,elapsed);
     }
     CloseHandle(event);
+    check(rayReadback->Map(0,nullptr,&mapped),"ray map");
+    UINT rayBad=0,dynamicBad=0,reflectionBad=0;
+    const auto* checks=static_cast<const UINT*>(mapped);
+    UINT previousMatches=0,initialMatches=0;
+    const auto original=world();
+    for(UINT y=0;y<32;++y)for(UINT x=0;x<32;++x){
+        UINT idx=x+y*32,expected=0;float top=-1000;
+        const float rx=float(x)-15.85f,rz=float(y)-15.85f;
+        for(UINT k=0;k<count;++k){const auto& b=blocks[k];if(std::abs(rx-b.x)<.5f && std::abs(rz-b.z)<.5f && b.y>top){top=b.y;expected=k+1;}}
+        if(checks[4*idx]!=expected)++rayBad;
+        UINT bits;std::memcpy(&bits,&blocks[idx%count].mat,sizeof(bits));if(checks[4*idx+1]!=bits)++dynamicBad;
+        if(idx<64){float actual;std::memcpy(&actual,&checks[4*idx+1],4);previousMatches+=actual==float((idx+frames-2)%6);initialMatches+=actual==original[idx].mat;}
+        // Brute-force reference independent of BVH construction and escape indices.
+        const float origin[3]={rx,.625f,rz},inv[3]={4.0f,1.0f/.6f,1.0f/.45f};
+        float nearest=1000.0f;UINT reflected=0;
+        for(UINT k=0;k<count;++k){
+            const float center[3]={blocks[k].x,blocks[k].y,blocks[k].z};
+            float enter=-1000.0f,leave=1000.0f;
+            for(int a=0;a<3;++a){
+                float a0=(center[a]-.5f-origin[a])*inv[a],a1=(center[a]+.5f-origin[a])*inv[a];
+                enter=std::max(enter,std::min(a0,a1));leave=std::min(leave,std::max(a0,a1));
+            }
+            if(leave>=enter && enter>.001f && (enter<nearest || (enter==nearest && k+1<reflected))){nearest=enter;reflected=k+1;}
+        }
+        if(checks[4*idx+2]!=reflected)++reflectionBad;
+    }
+    rayReadback->Unmap(0,nullptr);
+    std::printf("BVH_CHECK ray_errors=%u reflection_errors=%u dynamic_errors=%u total=1024 previous_tick_matches=%u initial_material_matches=%u (first64)\n",rayBad,reflectionBad,dynamicBad,previousMatches,initialMatches);
     check(patternReadback->Map(0,nullptr,&mapped),"pattern map");UINT bad=0,zeros=0;
     for(UINT y=0;y<32;++y) for(UINT x=0;x<32;++x){UINT val=0;std::memcpy(&val,static_cast<uint8_t*>(mapped)+pfp.Offset+y*pfp.Footprint.RowPitch+x*4,4);if(val!=((x+17*y+13*(frames-1))&255))++bad;if(val==0)++zeros;}
     std::printf("PATTERN_CHECK errors=%u zeros=%u\n",bad,zeros);
@@ -349,6 +423,7 @@ static int run(unsigned frames,unsigned workload) {
     saveBmp("frame.bmp",pixels,fp.Footprint.RowPitch);readback->Unmap(0,nullptr);
     std::sort(samples.begin(),samples.end());const double n=static_cast<double>(samples.size());
     std::printf("RESULT frames=%u measured=%zu median_ms=%.3f p95_ms=%.3f record_avg_ms=%.3f submit_avg_ms=%.3f pattern_bad=%u non_sky=%u hash=%016llx\n",frames,samples.size(),samples.empty()?0:samples[samples.size()/2],samples.empty()?0:samples[static_cast<size_t>((n-1)*.95)],n?recordTotal/n:0,n?submitTotal/n:0,bad,changed,static_cast<unsigned long long>(hash));
-    return bad||changed<1000?1:0;
+    std::printf("PHASE update_avg_ms=%.3f compute_avg_ms=%.3f graphics_avg_ms=%.3f\n",n?updateTotal/n:0,n?computeTotal/n:0,n?graphicsTotal/n:0);
+    return bad||rayBad||reflectionBad||dynamicBad||changed<1000?1:0;
 }
-int main(int argc,char** argv){try{unsigned frames=60,work=4;/* A hosted EXE can see the host's CRT argv. Only consume numeric demo args. */if(argc>1 && argv[1][0]>='0' && argv[1][0]<='9'){frames=static_cast<unsigned>(std::atoi(argv[1]));if(argc>2)work=static_cast<unsigned>(std::atoi(argv[2]));}if(frames<8||frames>1000||work<1||work>1000)return 2;return run(frames,work);}catch(const std::exception& e){std::fprintf(stderr,"ERROR %s\n",e.what());return 2;}}
+int main(int argc,char** argv){try{unsigned frames=60,work=4;wchar_t opt[16]{};if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_FRAMES",opt,16))frames=static_cast<unsigned>(_wtoi(opt));if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_DISPATCHES",opt,16))work=static_cast<unsigned>(_wtoi(opt));/* A hosted EXE can see the host's CRT argv. Only consume numeric demo args. */if(argc>1 && argv[1][0]>='0' && argv[1][0]<='9'){frames=static_cast<unsigned>(std::atoi(argv[1]));if(argc>2)work=static_cast<unsigned>(std::atoi(argv[2]));}if(frames<8||frames>4096||work<1||work>1000)return 2;return run(frames,work);}catch(const std::exception& e){std::fprintf(stderr,"ERROR %s\n",e.what());return 2;}}

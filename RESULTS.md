@@ -39,6 +39,49 @@ RGB 518400 像素：PC 对 cold/warm 均 518398 完全相同，2 个不同，1 �
 
 新增严格 API 回归模式：`-Mode standard -ApiProbe default-device`（`20261202-112746-066`）冷/热返回 E_INVALIDARG；`standard-list`（`20261202-112748-300`）冷/热退出 0xC0000005；`committed-rt`（`20261202-112750-365`）冷/热 Close 0x887A0004。正常模式通过。所有记录目录仅在本地，不包含在 Git 仓库。
 
+## 2026-12-02 BVH / BCPack / 动态 UMA 扩展
+
+双端 VS/PS/CS 转译 3/3，DXIL validator 0 failures，PCSH 18,976 bytes；Compute/Gfx prewarm 成功。最新测试使用 11:40 后的 build_ninja 构建产物，复制到独立结果目录，SHA256 `70ccaf5f0abb828303009fcf1c8fa75f32e23c642975ed9b51a6602dad8545b6`。不把仍有未提交修改的构建产物等同于 HEAD `8d6f581`；同样的问题也在 10:43 部署 DLL 复现。
+
+### BVH 与反射
+
+2026 个方块、4051 个节点、129632 B。软件 stackless BVH 遍历，1,024 条垂直射线和 1,024 条反射射线与独立 CPU brute-force 参考均零错误。Standard 60 帧最终画面 PC/Xbox 不同 3906/518400 像素（>2:1605，>10:2，最大73，MAE 0.0104353/255）；关闭反射后仍有3906个不同像素，故不能归因于反射。冷/热像素完全一致。运行目录 `20261202-114625-789`、`20261202-114639-928`。不声称实现 GTA 光照或硬件 BVH。GDKX 261000 cs_6_5 RayQuery 编译报 AllocateRayQuery unsupported，-noprecompile 同样失败；按用户要求暂停硬件 DXR，编译探针不进入常规构建。不列为兼容层缺陷。
+
+### BCPack
+
+SDK 压缩原始 BC blocks，SDK 解压结果作为 Windows reference。Xbox 使用 DirectStorage memory queue，cache=0、decode=1、neutral=0。六种模式每次实际解码后逐字节一致：
+
+| Codec | BC bytes | Packed bytes | mismatch |
+|---|---:|---:|---:|
+| BC1 | 32768 | 14188 | 0 |
+| BC3 | 65536 | 35582 | 0 |
+| BC4 | 32768 | 27393 | 0 |
+| BC5 | 65536 | 45715 | 0 |
+| BC6H | 65536 | 6676 | 0 |
+| BC7 | 65536 | 7842 | 0 |
+
+BC1 实际上传并作为材质采样；其余仅验证解码，不代表全部 GPU 格式和真实压缩流均已验证。未使用 BC2 或缓存占位。
+
+### UMA 动态内容与分配
+
+四种跨页尺寸 4097/65535/65537/2097153 B 的 Windows VirtualAlloc 与 XMemVirtualAlloc 分别报告 8192/65536/69632/2101248 B，D3D allocation info 分别 65536/65536/131072/2162688 B，双端一致。XMem GameUsed delta 与 region 一致，释放后 delta=0；两物理页 131072 B 映射到两个 CPU VA 只计 131072 B，跨页更新零错误。注意这是虚拟区域/兼容层计账及 D3D 需求，不等于实际 GPU+CPU 常驻总量；64K flag 报告4K rounding需区别真实主机内存与 Xbox 逻辑页语义，未用实体主机确认，不单立 bug。
+
+每帧更新前64个 block 的材质（固定整数 float 模式），在 GPU Compute 独立读回。最新 DLL 1000帧/32 dispatches:
+
+| Mode | Ray errors | Reflection errors | Dynamic errors | Pattern errors | Diff pixels |
+|---|---:|---:|---:|---:|---:|
+| standard |0|0|0|0|14700|
+| uma-buffer |0|0|57|0|39860|
+| uma-tiled |0|0|57|1020|173396|
+
+失败组前64个值全部等于创建前初始值，非上一帧（只有14个碰巧匹配）；60/600帧旧 DLL dynamic_errors=55，初始匹配64/64。旧 DLL UMA linear 同样全零；新 DLL tiled 1024个值全零（4个期望值本来为零）。区分 CPU alias 正确与 GPU backing stale；疑似注册/刷新路径，尚未隔离具体失败分支。新 DLL 结果目录 `20261202-114644-710`、`20261202-114655-549`、`20261202-114706-607`。
+
+### 性能与空刷新成本
+
+`20261202-114812-113`，standard 2200帧/32次 Compute Dispatch，排除前5帧与最后读回帧。Windows / Xbox warm 中位数 1.357/2.460ms，CPU record 平均 0.071/0.467ms，Compute 录制阶段 0.028/0.381ms，Graphics 0.013/0.044ms，submit+wait 1.294/2.004ms。首帧录制0.949/172.677ms，PSO 预热完成仍有明显首次开销。
+
+内部 telemetry 为截至2048次 Close 的累计快照（非全部2200帧），65504 dispatches，compute739.16ms，tblUma485.54ms（65.7%），nativeRec37.27ms，udResolve15.26ms，uavShadow4.65ms；133055 table scans、bufSrvs=0、refresh calls=0、实际 upload=0，raw matDecode=0、pool totalAllocCount=0、aliasTwinCopied=0、csSkipped=0。标准非 UMA table 的重复扫描存在实际 CPU 成本；不是所有485.54ms都能删除。优化须依据已解析 descriptor provenance、registry/mirror epoch 与生命周期证明无 UMA 范围才负缓存或早返回，绝不能重引入忽略 CPU dirty 的上层 memo。保留动态 UMA 验证与负对照。首次录制耗时未进一步定位；内部 GPU timestamp 缺失，submit+wait 不是纯 GPU 时间。
+
 ## 下一阶段测试建议（非已确认缺陷）
 
 保持同源、可切换工作负载：先为现有每帧录制路径增加分段 CPU 时间、首帧懒 PSO 等待与 descriptor 绑定阶段计时；再加入 chunk 多 draw、大型动态描述符池、流式资源、跨队列 compute、subresource/alias、HDR、多 RT、真实图形呈现。每种增量需先确保 Windows 与 guest 的读回及视觉输出一致，再比较开销。现有 4 descriptor / 1 indirect draw 每帧不足以复现原游戏 OOM 或光照异常。

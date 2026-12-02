@@ -12,7 +12,7 @@
 <PropertyGroup Condition="'$(Platform)'=='Gaming.Xbox.Scarlett.x64'"><IncludePath>$(Console_SdkIncludeRoot)</IncludePath><LibraryPath>$(Console_SdkLibPath)</LibraryPath></PropertyGroup>
 <ItemDefinitionGroup><ClCompile><LanguageStandard>stdcpp20</LanguageStandard><Optimization>MaxSpeed</Optimization><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><PreprocessorDefinitions>NOMINMAX;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\build\shaders\$(DemoFlavor);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
 <Link><SubSystem>Console</SubSystem></Link></ItemDefinitionGroup>
-<ItemDefinitionGroup Condition="'$(Platform)'=='Gaming.Xbox.Scarlett.x64'"><ClCompile><PreprocessorDefinitions>DEMO_XBOX;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><AdditionalDependencies>d3d12_xs.lib;xmem.lib;xg_xs.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
+<ItemDefinitionGroup Condition="'$(Platform)'=='Gaming.Xbox.Scarlett.x64'"><ClCompile><PreprocessorDefinitions>DEMO_XBOX;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><AdditionalDependencies>d3d12_xs.lib;xmem.lib;xg_xs.lib;dstorage_xs.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
 <ItemDefinitionGroup Condition="'$(Platform)'=='x64'"><Link><AdditionalDependencies>d3d12.lib;dxgi.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
 <ItemGroup><ClCompile Include="main.cpp" /><None Include="scene.hlsl" /></ItemGroup>
 <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
