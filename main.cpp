@@ -82,6 +82,7 @@ static void saveBmp(const char* path,const uint8_t* data,UINT pitch){
 static double ms(std::chrono::steady_clock::time_point a){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-a).count();}
 #include "materials.h"
 #include "memory_probe.h"
+#include "hook_client.h"
 #ifdef DEMO_XBOX
 // Native SDK entry points; exercises the same DLL and title-hook loading path
 // as a Scarlett title, without requiring external game data.
@@ -155,7 +156,13 @@ static void probeXboxMemory() {
 #endif
 static int run(unsigned frames,unsigned workload) {
 #ifdef DEMO_XBOX
+    DemoHookSession hooks;
+    DemoStreamingPool streamPool;
     probeXboxMemory();
+    hooks.begin(W,H);
+    wchar_t streaming[4]{};
+    const bool streamEnabled=GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_STREAMING",streaming,4)==1 && streaming[0]==L'1';
+    if(streamEnabled)streamPool.open(hooks);
     TestUser testUser;testUser.open();
 #endif
     auto start=std::chrono::steady_clock::now();
@@ -177,6 +184,18 @@ static int run(unsigned frames,unsigned workload) {
     check(D3D12CreateDevice(nullptr,D3D_FEATURE_LEVEL_11_0,OUT(dev)),"PC device");
 #endif
     probeMemoryAllocation(dev.get());
+#ifdef DEMO_XBOX
+    wchar_t displayProbe[4]{};
+    if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_DISPLAY",displayProbe,4)==1 && displayProbe[0]==L'1'){
+        D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
+        D3D12XBOX_RESOURCE_DESC dd{};
+        dd.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;dd.Width=W;dd.Height=H;dd.DepthOrArraySize=1;dd.MipLevels=1;
+        dd.Format=DXGI_FORMAT_R8G8B8A8_UNORM;dd.SampleDesc.Count=1;dd.Layout=D3D12XBOX_TEXTURE_LAYOUT_SWIZZLE_MODE_64KB_D;dd.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        Obj<ID3D12Resource> display;
+        const HRESULT hr=dev->CreateCommittedResourceX(&hp,D3D12_HEAP_FLAG_ALLOW_DISPLAY,&dd,D3D12_RESOURCE_STATE_COMMON,nullptr,OUT(display));
+        std::printf("DISPLAY_PROBE hr=%08lX\n",static_cast<unsigned long>(hr));check(hr,"display resource");
+    }
+#endif
     Obj<ID3D12CommandQueue> q;D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;check(dev->CreateCommandQueue(&qd,OUT(q)),"queue");
     Obj<ID3D12CommandAllocator> alloc;check(dev->CreateCommandAllocator(qd.Type,OUT(alloc)),"allocator");
     Obj<ID3D12GraphicsCommandList> l;
@@ -199,6 +218,7 @@ static int run(unsigned frames,unsigned workload) {
     std::printf("BVH nodes=%zu bytes=%zu material_bytes=%zu\n",nodes.size(),nodes.size()*sizeof(BvhNode),materialBytes.size());
     #ifdef DEMO_XBOX
     XboxMemory umaBlocks,umaPattern;
+    void* blockCpu=nullptr;
     wchar_t mode[32]{};
     GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_MODE",mode,32);
     const bool useUmaBlocks=wcscmp(mode,L"standard")!=0;
@@ -243,10 +263,15 @@ static int run(unsigned frames,unsigned workload) {
     // CPU-visible title memory bound by its GPU VA, like a console UMA allocation.
     // Keep the same logical content and shader interface as the PC version.
     if(useUmaBlocks){
-    umaBlocks.allocate((blocks.size()*sizeof(Block)+65535)&~size_t(65535));
-    std::memcpy(umaBlocks.p,blocks.data(),blocks.size()*sizeof(Block));
+    if(streamEnabled){
+        if(blocks.size()*sizeof(Block)>DemoStreamingPool::mappedPages*65536)throw std::runtime_error("stream block size");
+        blockCpu=streamPool.a;
+    }else{
+        umaBlocks.allocate((blocks.size()*sizeof(Block)+65535)&~size_t(65535));blockCpu=umaBlocks.p;
+    }
+    std::memcpy(blockCpu,blocks.data(),blocks.size()*sizeof(Block));
     auto bd=buffer(blocks.size()*sizeof(Block));
-    check(dev->CreatePlacedResourceX(reinterpret_cast<UINT64>(umaBlocks.p),&bd,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,OUT(blockBuffer)),"UMA blocks");
+    check(dev->CreatePlacedResourceX(reinterpret_cast<UINT64>(streamEnabled?streamPool.b:blockCpu),&bd,D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,OUT(blockBuffer)),"UMA blocks");
     }else{
         resource(dev.get(),blockBuffer,buffer(blocks.size()*sizeof(Block)),D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,"blocks");
         check(blockBuffer->Map(0,nullptr,&mapped),"blocks map");std::memcpy(mapped,blocks.data(),blocks.size()*sizeof(Block));blockBuffer->Unmap(0,nullptr);
@@ -339,12 +364,15 @@ static int run(unsigned frames,unsigned workload) {
     auto updateBlocks=[&](UINT tick){
         for(UINT k=0;k<64;++k)blocks[k].mat=float((k+tick)%6);
         #ifdef DEMO_XBOX
-        if(useUmaBlocks){std::memcpy(umaBlocks.p,blocks.data(),64*sizeof(Block));return;}
+        if(useUmaBlocks){std::memcpy(blockCpu,blocks.data(),64*sizeof(Block));return;}
         #endif
         void* p=nullptr;check(blockBuffer->Map(0,nullptr,&p),"dynamic blocks map");std::memcpy(p,blocks.data(),64*sizeof(Block));blockBuffer->Unmap(0,nullptr);
     };
     wchar_t reflectFlag[4]{};const bool reflections=!(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_REFLECTIONS",reflectFlag,4)==1 && reflectFlag[0]==L'0');
+    wchar_t captureOpt[16]{};UINT captureEvery=0;
+    if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_CAPTURE_EVERY",captureOpt,16))captureEvery=static_cast<UINT>(_wtoi(captureOpt));
     for(UINT i=0;i<frames;++i){
+        const bool checkpoint=captureEvery && (i+1)%captureEvery==0 && i+1<frames;
         auto frameStart=std::chrono::steady_clock::now();
         updateBlocks(i);const double updateTime=ms(frameStart);
         check(alloc->Reset(),"allocator reset");check(l->Reset(alloc.get(),nullptr),"list reset");
@@ -371,6 +399,12 @@ static int run(unsigned frames,unsigned workload) {
         l->ExecuteIndirect(signature.get(),1,args.get(),0,nullptr,0);
         const double graphicsTime=ms(graphicsStart);
         transition(l.get(),args.get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if(checkpoint){
+            transition(l.get(),color.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION a{},b{};a.pResource=color.get();a.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;b.pResource=readback.get();b.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;b.PlacedFootprint=fp;
+            l->CopyTextureRegion(&b,0,0,0,&a,nullptr);
+            transition(l.get(),color.get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
         if(i+1==frames){
             transition(l.get(),color.get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
             transition(l.get(),pat.get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE,1);
@@ -383,8 +417,16 @@ static int run(unsigned frames,unsigned workload) {
         ID3D12CommandList* lists[]={l.get()};q->ExecuteCommandLists(1,lists);check(q->Signal(fence.get(),i+1),"signal");check(fence->SetEventOnCompletion(i+1,event),"set event");
         if(WaitForSingleObject(event,30000)!=WAIT_OBJECT_0)throw std::runtime_error("GPU timeout");
         double submit=ms(submitStart),elapsed=ms(frameStart);
-        if(i>=5 && i+1<frames){samples.push_back(elapsed);recordTotal+=record;submitTotal+=submit;updateTotal+=updateTime;computeTotal+=computeTime;graphicsTotal+=graphicsTime;}
+        if(i>=5 && i+1<frames && !checkpoint){samples.push_back(elapsed);recordTotal+=record;submitTotal+=submit;updateTotal+=updateTime;computeTotal+=computeTime;graphicsTotal+=graphicsTime;}
         std::printf("FRAME %u record_ms=%.3f submit_wait_ms=%.3f total_ms=%.3f\n",i,record,submit,elapsed);
+        if(checkpoint){
+            check(readback->Map(0,nullptr,&mapped),"checkpoint map");
+            char file[48];std::snprintf(file,sizeof(file),"frame-%05u.bmp",i+1);
+            saveBmp(file,static_cast<const uint8_t*>(mapped)+fp.Offset,fp.Footprint.RowPitch);
+            readback->Unmap(0,nullptr);
+            std::printf("CAPTURE frame=%u file=%s timing_excluded=1\n",i+1,file);
+        }
+        if((i&63u)==0 || checkpoint)std::fflush(stdout);
     }
     CloseHandle(event);
     check(rayReadback->Map(0,nullptr,&mapped),"ray map");
@@ -426,4 +468,4 @@ static int run(unsigned frames,unsigned workload) {
     std::printf("PHASE update_avg_ms=%.3f compute_avg_ms=%.3f graphics_avg_ms=%.3f\n",n?updateTotal/n:0,n?computeTotal/n:0,n?graphicsTotal/n:0);
     return bad||rayBad||reflectionBad||dynamicBad||changed<1000?1:0;
 }
-int main(int argc,char** argv){try{unsigned frames=60,work=4;wchar_t opt[16]{};if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_FRAMES",opt,16))frames=static_cast<unsigned>(_wtoi(opt));if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_DISPATCHES",opt,16))work=static_cast<unsigned>(_wtoi(opt));/* A hosted EXE can see the host's CRT argv. Only consume numeric demo args. */if(argc>1 && argv[1][0]>='0' && argv[1][0]<='9'){frames=static_cast<unsigned>(std::atoi(argv[1]));if(argc>2)work=static_cast<unsigned>(std::atoi(argv[2]));}if(frames<8||frames>4096||work<1||work>1000)return 2;return run(frames,work);}catch(const std::exception& e){std::fprintf(stderr,"ERROR %s\n",e.what());return 2;}}
+int main(int argc,char** argv){std::printf("RUN_ID pid=%lu\n",GetCurrentProcessId());std::fflush(stdout);try{unsigned frames=60,work=4;wchar_t opt[16]{};if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_FRAMES",opt,16))frames=static_cast<unsigned>(_wtoi(opt));if(GetEnvironmentVariableW(L"XBOX_VOXEL_DEMO_DISPATCHES",opt,16))work=static_cast<unsigned>(_wtoi(opt));/* A hosted EXE can see the host's CRT argv. Only consume numeric demo args. */if(argc>1 && argv[1][0]>='0' && argv[1][0]<='9'){frames=static_cast<unsigned>(std::atoi(argv[1]));if(argc>2)work=static_cast<unsigned>(std::atoi(argv[2]));}if(frames<8||frames>4096||work<1||work>1000)return 2;return run(frames,work);}catch(const std::exception& e){std::fprintf(stderr,"ERROR %s\n",e.what());return 2;}}

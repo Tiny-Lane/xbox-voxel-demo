@@ -44,6 +44,16 @@ def main():
     results = {name: compare(pc, load_bmp(root/name/'frame.bmp'))
                for name in ('xbox-cold', 'xbox-warm')}
     results['cold_vs_warm'] = compare(load_bmp(root/'xbox-cold'/'frame.bmp'), load_bmp(root/'xbox-warm'/'frame.bmp'))
+    # Match only identical checkpoint names, never compare different frames.
+    checkpoints = {}
+    for ref in sorted((root/'pc').glob('frame-*.bmp')):
+        checkpoint = {}
+        for name in ('xbox-cold', 'xbox-warm'):
+            guest = root/name/ref.name
+            checkpoint[name] = compare(load_bmp(ref), load_bmp(guest)) if guest.is_file() else None
+        checkpoints[ref.name] = checkpoint
+    if checkpoints:
+        results['checkpoints'] = checkpoints
     report = json.dumps(results, indent=2)
     (root/'image-comparison.json').write_text(report+'\n', encoding='utf-8')
     print(report)

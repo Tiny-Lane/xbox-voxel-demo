@@ -82,6 +82,14 @@ BC1 实际上传并作为材质采样；其余仅验证解码，不代表全部 
 
 内部 telemetry 为截至2048次 Close 的累计快照（非全部2200帧），65504 dispatches，compute739.16ms，tblUma485.54ms（65.7%），nativeRec37.27ms，udResolve15.26ms，uavShadow4.65ms；133055 table scans、bufSrvs=0、refresh calls=0、实际 upload=0，raw matDecode=0、pool totalAllocCount=0、aliasTwinCopied=0、csSkipped=0。标准非 UMA table 的重复扫描存在实际 CPU 成本；不是所有485.54ms都能删除。优化须依据已解析 descriptor provenance、registry/mirror epoch 与生命周期证明无 UMA 范围才负缓存或早返回，绝不能重引入忽略 CPU dirty 的上层 memo。保留动态 UMA 验证与负对照。首次录制耗时未进一步定位；内部 GPU timestamp 缺失，submit+wait 不是纯 GPU 时间。
 
+## 2026-12-02 Hook 与实测记录扩展
+
+同仓库完成 CPU ISA/XMem/FFX/streaming/display hooks、实际 XMem/XCRDAPI audit rings CSV、实际 title PID 进程采样、连续 telemetry timeline、逐帧 CSV、阶段截图和 JSON/Markdown 报告。标准 60 帧 `20261202-120105-468` 全阶段退出0；`20261202-120131-788` SDK CreateCommittedResourceX + ALLOW_DISPLAY 实际回调分配 2,490,368 B，冷/热通过。CPU ISA callback 有效，零 patch（没有需要修补的指令）；FFX 查询960×540、mode Off，非 FSR dispatch。XMem 审计5条、DirectStorage审计6条，正常关闭无覆盖。
+
+`20261202-120136-710`（较新 DLL）-StreamingHook：64 MiB 双 VA 保留区域、2个物理页，实际使用 GPU alias VA 绑定 block buffer；发布表1024项，XMem审计10条，GPU 动态材质仍55/1024错误、64/64初始值；宿主 streaming query 未触发（stream_queries=0），仅证明注册和映射，不证明 host 使用 page table。不另立未确认缺陷，关联 DEMO-UMA-02。冷/热失败仍保存完整报告。
+
+`20261202-120348-014`：较新 DLL 2200帧/32 dispatch，截图550/1100/1650与末帧；每端2191个计时样本，全部 correctness通过。实际 child PID 与 telemetry PID 一致；25次 Xbox cold/warm 内存样本，Windows 12次。采样峰值 private bytes PC 110563328 / cold 362983424 / warm 318160896；不是总GPU residency或已证明的冗余。此前直接采样 launcher PID 的数据不用于比较。热运行 compute 722.29ms、tblUma472.13ms、133055表扫描、0 buffer SRV、0 refresh，再次验证 DEMO-PERF-01。三个 capture checkpoint 不纳入计时；热 median 2.471ms、PC 1.231ms，包含监测配置的差异，不直接与未开启审计的早期运行混算。未重新编译主仓库，沿用同一较新 DLL hash。硬件DXR仍暂停。
+
 ## 下一阶段测试建议（非已确认缺陷）
 
 保持同源、可切换工作负载：先为现有每帧录制路径增加分段 CPU 时间、首帧懒 PSO 等待与 descriptor 绑定阶段计时；再加入 chunk 多 draw、大型动态描述符池、流式资源、跨队列 compute、subresource/alias、HDR、多 RT、真实图形呈现。每种增量需先确保 Windows 与 guest 的读回及视觉输出一致，再比较开销。现有 4 descriptor / 1 indirect draw 每帧不足以复现原游戏 OOM 或光照异常。
